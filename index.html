@@ -1,0 +1,1795 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Meeting Room Booking - Vivre Group</title>
+  <!-- Inline SVG favicon to prevent /favicon.ico 404 errors -->
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231c1917'/%3E%3Cpath d='M8 10h16v3H8zm0 6h11v3H8zm0 6h14v3H8z' fill='%23f59e0b'/%3E%3C/svg%3E"
+  />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    body {
+      font-family: 'Inter', sans-serif;
+    }
+  </style>
+  <!-- Supabase JS SDK -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+</head>
+<body class="bg-stone-100 text-stone-800 antialiased">
+  <div id="root"></div>
+
+  <!-- React 18, ReactDOM 18, and Babel Standalone -->
+  <script src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js" crossorigin></script>
+  <script src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js" crossorigin></script>
+  <script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.26.0/babel.min.js" crossorigin></script>
+
+  <script type="text/babel">
+    const ReactLib = window.React;
+    const ReactDOMLib = window.ReactDOM;
+    const { useState, useEffect, useMemo, useCallback, useRef } = ReactLib;
+
+    // =========================================================================
+    // CONFIGURATION & CONSTANTS
+    // =========================================================================
+    const SUPABASE_URL = 'https://lifotlzjgcjbpkiivwrc.supabase.co';
+    const SUPABASE_ANON_KEY =
+      'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImxpZm90bHpqZ2NqYnBraWl2d3JjIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYyODQwMzUsImV4cCI6MjExMTg2MDAzNX0.WJ0rk605KyIzu_eVt_qEywmbk_XHrc5BC40zyWdX3Ac';
+
+    const GOOGLE_CALENDAR_ID =
+      'c_1db8f9ebb3601354866a752a4a13b9a9adcf4b40b4c92ed5f0a0e49f9ce93251@group.calendar.google.com';
+
+    const GOOGLE_CALENDAR_EMBED_URL =
+      'https://calendar.google.com/calendar/embed?src=c_1db8f9ebb3601354866a752a4a13b9a9adcf4b40b4c92ed5f0a0e49f9ce93251%40group.calendar.google.com&ctz=Asia%2FMakassar';
+
+    const DEFAULT_GCAL_WEBHOOK_URL =
+      'https://script.google.com/a/macros/vivre-group.com/s/AKfycbw3ont21nEp5qiChEp_Q6tacHrfxUE-i1cfKG-btnmmWeBpdzXGT7WH3DG0b7PNC9c_/exec';
+
+    const LOCAL_BOOKINGS_STORAGE_KEY = 'vivre_local_room_bookings_v1';
+    const MAX_GUESTS = 16;
+
+    const ROOM_BOOKINGS_SQL = `create table if not exists public.room_bookings (
+  id uuid primary key default gen_random_uuid(),
+  room_name text not null,
+  title text not null,
+  booked_by text not null,
+  user_uid text,
+  booking_date date not null,
+  start_time text not null,
+  end_time text not null,
+  guests text[] default '{}'::text[],
+  notes text default '',
+  created_at timestamptz default now()
+);
+
+alter table public.room_bookings enable row level security;
+
+create policy "Allow public read room_bookings"
+on public.room_bookings for select
+using (true);
+
+create policy "Allow public insert room_bookings"
+on public.room_bookings for insert
+with check (true);
+
+create policy "Allow public delete room_bookings"
+on public.room_bookings for delete
+using (true);`;
+
+    const ROOMS = [
+      {
+        id: 'Central Kitchen Meeting Room',
+        name: 'Central Kitchen Meeting Room',
+        capacity: 16,
+        zone: 'Central Kitchen',
+        facilities: {
+          en: ['Projector / Wireless', 'Whiteboard', 'Wi-Fi', 'Air Conditioning', 'Dedicated Table and Chairs'],
+          id: ['Projector / Wireless', 'Papan Tulis', 'Wi-Fi', 'AC', 'Meja dan Kursi Khusus']
+        },
+        description: {
+          en: 'Centralized meeting space for operational coordination, team briefings, and project discussions.',
+          id: 'Ruang rapat terpusat untuk koordinasi operasional, briefing tim, dan diskusi proyek.'
+        }
+      },
+      {
+        id: 'Central Kitchen Food Tasting',
+        name: 'Central Kitchen Food Tasting',
+        capacity: 12,
+        zone: 'Central Kitchen',
+        facilities: {
+          en: ['Prep Counter', 'Bar Counter', 'Menu Evaluation Lighting', 'Air Conditioning', 'Wi-Fi'],
+          id: ['Prep Counter', 'Bar Counter', 'Lampu Evaluasi Menu', 'AC', 'Wi-Fi']
+        },
+        description: {
+          en: 'Dedicated room for menu tasting sessions, ingredient quality assessment, and dish curation.',
+          id: 'Ruang khusus uji rasa menu, penilaian kualitas bahan baku, dan kurasi hidangan.'
+        }
+      },
+      {
+        id: 'Wantilan Taman Bhagawan',
+        name: 'Wantilan Taman Bhagawan',
+        capacity: 40,
+        zone: 'Taman Bhagawan',
+        facilities: {
+          en: ['Smart TV / HDMI / Wireless', 'Sound System', 'Flexible Seating'],
+          id: ['Smart TV / HDMI / Wireless', 'Sound System', 'Area Taman', 'Kursi Fleksibel']
+        },
+        description: {
+          en: 'Traditional open-air pavilion set in lush gardens for large gatherings or special events.',
+          id: 'Paviliun tradisional terbuka dengan suasana taman asri untuk pertemuan besar atau acara khusus.'
+        }
+      }
+    ];
+
+    const supabaseClient =
+      window.supabase && typeof window.supabase.createClient === 'function'
+        ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY)
+        : null;
+
+    // =========================================================================
+    // HELPER FUNCTIONS
+    // =========================================================================
+    function getTodayDateString() {
+      const now = new Date();
+      const yyyy = now.getFullYear();
+      const mm = String(now.getMonth() + 1).padStart(2, '0');
+      const dd = String(now.getDate()).padStart(2, '0');
+      return `${yyyy}-${mm}-${dd}`;
+    }
+
+    function loadLocalBookings() {
+      try {
+        const raw = localStorage.getItem(LOCAL_BOOKINGS_STORAGE_KEY);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch (err) {
+        console.warn('Failed reading local bookings fallback:', err);
+        return [];
+      }
+    }
+
+    function saveLocalBookings(items) {
+      try {
+        localStorage.setItem(LOCAL_BOOKINGS_STORAGE_KEY, JSON.stringify(items));
+      } catch (err) {
+        console.warn('Failed writing local bookings fallback:', err);
+      }
+    }
+
+    function buildWitaIsoString(dateStr, timeStr) {
+      const cleanTime = (timeStr || '09:00').slice(0, 5);
+      const [hh = '09', mm = '00'] = cleanTime.split(':');
+      return `${dateStr}T${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:00+08:00`;
+    }
+
+    function isBookingCreator(item, currentEmail) {
+      const userEmail = String(currentEmail || '').trim().toLowerCase();
+      if (!userEmail || !item) return false;
+      const ownerCandidates = [item.user_uid, item.booked_by, item.created_by, item.email]
+        .map((val) => String(val || '').trim().toLowerCase())
+        .filter(Boolean);
+      return ownerCandidates.includes(userEmail);
+    }
+
+    function App() {
+      const [lang, setLang] = useState('en');
+      const [authUser, setAuthUser] = useState(null);
+      const [providerToken, setProviderToken] = useState('');
+      const [authLoading, setAuthLoading] = useState(true);
+      const [loginError, setLoginError] = useState('');
+
+      // Top bar dropdown state
+      const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+      const profileMenuRef = useRef(null);
+
+      // Active users from Supabase `Users` table (only Status === "Active")
+      const [activeUsers, setActiveUsers] = useState([]);
+      const [loadingGuests, setLoadingGuests] = useState(false);
+      const [guestsError, setGuestsError] = useState('');
+
+      // Bookings & Supabase table status
+      const [bookings, setBookings] = useState(() => loadLocalBookings());
+      const [tableMissing404, setTableMissing404] = useState(false);
+      const [detectedColumns, setDetectedColumns] = useState(null);
+      const [loadingBookings, setLoadingBookings] = useState(false);
+      const [submitting, setSubmitting] = useState(false);
+      const [pendingDeleteBooking, setPendingDeleteBooking] = useState(null);
+      const [deletingBookingId, setDeletingBookingId] = useState(null);
+      const [toast, setToast] = useState(null);
+      const [calendarReloadKey, setCalendarReloadKey] = useState(0);
+
+      // Room-only filter for schedule & Google Calendar view
+      const [selectedRoomFilter, setSelectedRoomFilter] = useState('ALL');
+
+      // Booking form states
+      const [formRoom, setFormRoom] = useState(ROOMS[0].id);
+      const [formDate, setFormDate] = useState(() => getTodayDateString());
+      const [formStartTime, setFormStartTime] = useState('09:00');
+      const [formEndTime, setFormEndTime] = useState('10:30');
+      const [formTitle, setFormTitle] = useState('');
+      const [selectedGuestToAdd, setSelectedGuestToAdd] = useState('');
+      const [selectedGuests, setSelectedGuests] = useState([]);
+      const [formNotes, setFormNotes] = useState('');
+
+      const showToast = useCallback((type, message) => {
+        setToast({ type, message });
+        setTimeout(() => {
+          setToast(null);
+        }, 5000);
+      }, []);
+
+      // Close profile dropdown when clicking outside
+      useEffect(() => {
+        const handleOutsideClick = (event) => {
+          if (profileMenuRef.current && !profileMenuRef.current.contains(event.target)) {
+            setProfileMenuOpen(false);
+          }
+        };
+        document.addEventListener('mousedown', handleOutsideClick);
+        return () => document.removeEventListener('mousedown', handleOutsideClick);
+      }, []);
+
+      // Load active users from Supabase `Users` table (filtered strictly to Status === "Active")
+      const fetchActiveUsers = useCallback(async () => {
+        setLoadingGuests(true);
+        setGuestsError('');
+        try {
+          const res = await fetch(`${SUPABASE_URL}/rest/v1/Users?select=*`, {
+            method: 'GET',
+            headers: {
+              apikey: SUPABASE_ANON_KEY,
+              Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+              'Content-Type': 'application/json'
+            }
+          });
+
+          if (!res.ok) {
+            const errText = await res.text();
+            console.warn('fetchActiveUsers non-ok:', res.status, errText);
+            setGuestsError(
+              lang === 'en'
+                ? `Failed to load active users (${res.status}).`
+                : `Gagal memuat daftar email aktif (${res.status}).`
+            );
+            setActiveUsers([]);
+            return;
+          }
+
+          const rows = await res.json();
+          if (!Array.isArray(rows)) {
+            setActiveUsers([]);
+            return;
+          }
+
+          const activeOnly = rows
+            .filter((row) => {
+              if (!row || typeof row !== 'object') return false;
+              const statusVal = String(row.Status ?? row.status ?? row.STATUS ?? '')
+                .trim()
+                .toLowerCase();
+              return statusVal === 'active';
+            })
+            .map((row) => {
+              const rawEmail =
+                row.USER_UID ??
+                row.user_uid ??
+                row.User_Uid ??
+                row.email ??
+                row.Email ??
+                row.EMAIL ??
+                '';
+              const email = String(Array.isArray(rawEmail) ? rawEmail[0] || '' : rawEmail)
+                .trim()
+                .toLowerCase();
+
+              const rawName =
+                row.Name ??
+                row.name ??
+                row.NAME ??
+                row.full_name ??
+                row.Full_Name ??
+                '';
+              const name = String(rawName || '').trim();
+
+              const rawDept =
+                row.Department ??
+                row.department ??
+                row.DEPARTMENT ??
+                row.dept ??
+                '';
+              const department = String(rawDept || '').trim();
+
+              return { email, name, department };
+            })
+            .filter((u) => Boolean(u.email) && u.email.includes('@'));
+
+          // Deduplicate by email
+          const seen = new Set();
+          const uniqueActive = activeOnly.filter((u) => {
+            if (seen.has(u.email)) return false;
+            seen.add(u.email);
+            return true;
+          });
+
+          setActiveUsers(uniqueActive);
+        } catch (err) {
+          console.error('Error loading active users:', err);
+          setGuestsError(
+            lang === 'en'
+              ? 'Error loading registered emails.'
+              : 'Terjadi kesalahan saat memuat email terdaftar.'
+          );
+          setActiveUsers([]);
+        } finally {
+          setLoadingGuests(false);
+        }
+      }, [lang]);
+
+      // Check if email is registered and Active in Supabase `Users` table
+      const verifyRegisteredUser = useCallback(
+        async (email) => {
+          const normalizedEmail = (email || '').trim().toLowerCase();
+          if (!normalizedEmail) {
+            return {
+              allowed: false,
+              error:
+                lang === 'en'
+                  ? 'Google account email not found.'
+                  : 'Email akun Google tidak ditemukan.'
+            };
+          }
+
+          try {
+            const endpoint = `${SUPABASE_URL}/rest/v1/Users?USER_UID=ilike.${encodeURIComponent(
+              normalizedEmail
+            )}&select=*`;
+            const res = await fetch(endpoint, {
+              method: 'GET',
+              headers: {
+                apikey: SUPABASE_ANON_KEY,
+                Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+                'Content-Type': 'application/json'
+              }
+            });
+
+            if (!res.ok) {
+              return {
+                allowed: false,
+                error:
+                  lang === 'en'
+                    ? `Unable to verify user in Supabase (Status ${res.status}).`
+                    : `Gagal memverifikasi pengguna di Supabase (Status ${res.status}).`
+              };
+            }
+
+            const rows = await res.json();
+            if (!Array.isArray(rows) || rows.length === 0) {
+              return {
+                allowed: false,
+                error:
+                  lang === 'en'
+                    ? `Access denied: ${normalizedEmail} is not registered in Users.`
+                    : `Akses ditolak: ${normalizedEmail} belum terdaftar di database Users.`
+              };
+            }
+
+            const record = rows[0];
+            const statusVal = String(record.Status ?? record.status ?? record.STATUS ?? 'Active')
+              .trim()
+              .toLowerCase();
+
+            if (statusVal !== 'active') {
+              return {
+                allowed: false,
+                error:
+                  lang === 'en'
+                    ? `Access denied: ${normalizedEmail} status is not Active.`
+                    : `Akses ditolak: status akun ${normalizedEmail} tidak Active.`
+              };
+            }
+
+            const displayName =
+              record.Name ||
+              record.name ||
+              record.NAME ||
+              record.full_name ||
+              normalizedEmail.split('@')[0];
+
+            const displayDepartment =
+              record.Department ||
+              record.department ||
+              record.DEPARTMENT ||
+              record.dept ||
+              record.role ||
+              'STAFF';
+
+            const badgeRole =
+              record.Role || record.role || record.Access || record.access || '';
+
+            return {
+              allowed: true,
+              user: {
+                email: normalizedEmail,
+                name: displayName,
+                department: displayDepartment,
+                badgeRole
+              }
+            };
+          } catch (err) {
+            console.error('Error verifying user:', err);
+            return {
+              allowed: false,
+              error:
+                lang === 'en'
+                  ? 'Network error while verifying user.'
+                  : 'Kesalahan jaringan saat memverifikasi pengguna.'
+            };
+          }
+        },
+        [lang]
+      );
+
+      const completeLoginWithUser = useCallback(
+        async (email, profile = {}, token = '') => {
+          setLoginError('');
+          setAuthLoading(true);
+          const result = await verifyRegisteredUser(email);
+          setAuthLoading(false);
+
+          if (!result.allowed) {
+            setAuthUser(null);
+            setLoginError(result.error);
+            try {
+              sessionStorage.removeItem('vivre_room_auth_user');
+              if (supabaseClient) await supabaseClient.auth.signOut();
+            } catch (_) {}
+            return;
+          }
+
+          if (token) {
+            setProviderToken(token);
+            try {
+              sessionStorage.setItem('vivre_gcal_provider_token', token);
+            } catch (_) {}
+          }
+
+          const sessionUser = {
+            email: result.user.email,
+            name: result.user.name,
+            department: result.user.department,
+            badgeRole: result.user.badgeRole,
+            picture: profile.picture || ''
+          };
+
+          setAuthUser(sessionUser);
+          try {
+            sessionStorage.setItem('vivre_room_auth_user', JSON.stringify(sessionUser));
+          } catch (_) {}
+        },
+        [verifyRegisteredUser]
+      );
+
+      // Restore session or process OAuth callback
+      useEffect(() => {
+        let isMounted = true;
+        let authSub = null;
+
+        try {
+          const savedToken = sessionStorage.getItem('vivre_gcal_provider_token');
+          if (savedToken && isMounted) setProviderToken(savedToken);
+        } catch (_) {}
+
+        const initSession = async () => {
+          setAuthLoading(true);
+          try {
+            if (supabaseClient) {
+              const { data: sData } = await supabaseClient.auth.getSession();
+              const session = sData?.session;
+              if (isMounted && session?.user?.email) {
+                if (window.location.hash.includes('access_token=')) {
+                  window.history.replaceState(null, '', window.location.pathname + window.location.search);
+                }
+                await completeLoginWithUser(
+                  session.user.email,
+                  {
+                    picture:
+                      session.user.user_metadata?.avatar_url ||
+                      session.user.user_metadata?.picture ||
+                      ''
+                  },
+                  session.provider_token || ''
+                );
+                return;
+              }
+
+              const { data: listener } = supabaseClient.auth.onAuthStateChange(async (event, nextSession) => {
+                if (!isMounted) return;
+                if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') && nextSession?.user?.email) {
+                  await completeLoginWithUser(
+                    nextSession.user.email,
+                    {
+                      picture:
+                        nextSession.user.user_metadata?.avatar_url ||
+                        nextSession.user.user_metadata?.picture ||
+                        ''
+                    },
+                    nextSession.provider_token || ''
+                  );
+                }
+              });
+              authSub = listener?.subscription;
+            }
+
+            const hash = window.location.hash || '';
+            if (hash.includes('access_token=')) {
+              const params = new URLSearchParams(hash.replace(/^#/, ''));
+              const accessToken = params.get('access_token');
+              const provToken = params.get('provider_token') || '';
+              if (accessToken) {
+                const uRes = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+                  headers: {
+                    apikey: SUPABASE_ANON_KEY,
+                    Authorization: `Bearer ${accessToken}`
+                  }
+                });
+                if (uRes.ok) {
+                  const uData = await uRes.json();
+                  if (isMounted && uData?.email) {
+                    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+                    await completeLoginWithUser(
+                      uData.email,
+                      {
+                        picture:
+                          uData.user_metadata?.avatar_url ||
+                          uData.user_metadata?.picture ||
+                          ''
+                      },
+                      provToken
+                    );
+                    return;
+                  }
+                }
+              }
+            }
+
+            const savedUser = sessionStorage.getItem('vivre_room_auth_user');
+            if (savedUser && isMounted) {
+              const parsed = JSON.parse(savedUser);
+              if (parsed?.email) {
+                const check = await verifyRegisteredUser(parsed.email);
+                if (isMounted && check.allowed) {
+                  setAuthUser({
+                    ...parsed,
+                    name: check.user.name,
+                    department: check.user.department,
+                    badgeRole: check.user.badgeRole
+                  });
+                } else if (isMounted) {
+                  sessionStorage.removeItem('vivre_room_auth_user');
+                  setAuthUser(null);
+                }
+              }
+            }
+          } catch (err) {
+            console.warn('Auth init warning:', err);
+          } finally {
+            if (isMounted) setAuthLoading(false);
+          }
+        };
+
+        initSession();
+        return () => {
+          isMounted = false;
+          if (authSub) authSub.unsubscribe();
+        };
+      }, [completeLoginWithUser, verifyRegisteredUser]);
+
+      const handleGoogleSignIn = async () => {
+        setLoginError('');
+        if (window.location.protocol === 'file:') {
+          setLoginError(
+            lang === 'en'
+              ? 'Google OAuth requires http:// or https:// (e.g. localhost:5173).'
+              : 'Google OAuth membutuhkan URL http:// atau https:// (mis. localhost:5173).'
+          );
+          return;
+        }
+
+        const isHttp = window.location.protocol === 'http:' || window.location.protocol === 'https:';
+        const redirectTo = isHttp ? `${window.location.origin}${window.location.pathname}` : undefined;
+        const inIframe = window.self !== window.top;
+
+        try {
+          if (supabaseClient) {
+            const { data, error } = await supabaseClient.auth.signInWithOAuth({
+              provider: 'google',
+              options: {
+                redirectTo,
+                skipBrowserRedirect: inIframe,
+                scopes: 'https://www.googleapis.com/auth/calendar.events',
+                queryParams: {
+                  prompt: 'select_account'
+                }
+              }
+            });
+
+            if (error) {
+              setLoginError(error.message);
+              return;
+            }
+
+            if (inIframe && data?.url) {
+              const popup = window.open(
+                data.url,
+                'vivre_google_oauth',
+                'width=520,height=640,menubar=no,toolbar=no,location=yes,status=no'
+              );
+              if (!popup) {
+                window.open(data.url, '_blank');
+              } else {
+                const timer = setInterval(async () => {
+                  if (popup.closed) {
+                    clearInterval(timer);
+                    const { data: sData } = await supabaseClient.auth.getSession();
+                    if (sData?.session?.user?.email) {
+                      await completeLoginWithUser(
+                        sData.session.user.email,
+                        {
+                          picture:
+                            sData.session.user.user_metadata?.avatar_url ||
+                            sData.session.user.user_metadata?.picture ||
+                            ''
+                        },
+                        sData.session.provider_token || ''
+                      );
+                    }
+                  }
+                }, 800);
+              }
+            }
+          } else {
+            const fallbackUrl = `${SUPABASE_URL}/auth/v1/authorize?provider=google${
+              redirectTo ? `&redirect_to=${encodeURIComponent(redirectTo)}` : ''
+            }`;
+            window.location.href = fallbackUrl;
+          }
+        } catch (err) {
+          console.error('Google OAuth failed:', err);
+          setLoginError(
+            lang === 'en' ? 'Unable to start Google Sign-In.' : 'Gagal memulai login Google.'
+          );
+        }
+      };
+
+      const handleLogout = async () => {
+        setProfileMenuOpen(false);
+        setPendingDeleteBooking(null);
+        setAuthUser(null);
+        setProviderToken('');
+        setLoginError('');
+        try {
+          sessionStorage.removeItem('vivre_room_auth_user');
+          sessionStorage.removeItem('vivre_gcal_provider_token');
+          if (supabaseClient) {
+            await supabaseClient.auth.signOut();
+          }
+        } catch (_) {}
+      };
+
+      // Fetch bookings from Supabase `room_bookings` and detect existing columns
+      const fetchBookings = useCallback(async () => {
+        if (!authUser) return;
+        setLoadingBookings(true);
+        try {
+          const res = await fetch(`${SUPABASE_URL}/rest/v1/room_bookings?select=*`, {
+            method: 'GET',
+            headers: {
+              apikey: SUPABASE_ANON_KEY,
+              Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+              'Content-Type': 'application/json'
+            }
+          });
+
+          if (res.status === 404) {
+            setTableMissing404(true);
+            setBookings(loadLocalBookings());
+            return;
+          }
+
+          if (!res.ok) {
+            console.warn('room_bookings fetch error:', res.status);
+            setBookings(loadLocalBookings());
+            return;
+          }
+
+          setTableMissing404(false);
+          const rows = await res.json();
+          const list = Array.isArray(rows) ? rows : [];
+
+          if (list.length > 0 && typeof list[0] === 'object') {
+            setDetectedColumns(Object.keys(list[0]));
+          }
+
+          const sorted = [...list].sort((a, b) => {
+            const keyA = `${a.booking_date || ''} ${a.start_time || ''}`;
+            const keyB = `${b.booking_date || ''} ${b.start_time || ''}`;
+            return keyA.localeCompare(keyB);
+          });
+          setBookings(sorted);
+        } catch (err) {
+          console.warn('Error fetching bookings:', err);
+          setBookings(loadLocalBookings());
+        } finally {
+          setLoadingBookings(false);
+        }
+      }, [authUser]);
+
+      useEffect(() => {
+        if (authUser) {
+          fetchBookings();
+          fetchActiveUsers();
+        }
+      }, [authUser, fetchBookings, fetchActiveUsers]);
+
+      const handleRemoveGuest = (emailToRemove) => {
+        setSelectedGuests((prev) => prev.filter((g) => g !== emailToRemove));
+      };
+
+      const hasTimeConflict = useCallback(
+        (roomName, dateStr, startStr, endStr) => {
+          const toMinutes = (t) => {
+            const [hh, mm] = (t || '00:00').slice(0, 5).split(':').map(Number);
+            return (hh || 0) * 60 + (mm || 0);
+          };
+          const s = toMinutes(startStr);
+          const e = toMinutes(endStr);
+          if (e <= s) return true;
+
+          return bookings.some((b) => {
+            if (b.room_name !== roomName || b.booking_date !== dateStr) return false;
+            const bStart = toMinutes(b.start_time || '00:00');
+            const bEnd = toMinutes(b.end_time || '23:59');
+            return s < bEnd && e > bStart;
+          });
+        },
+        [bookings]
+      );
+
+      // Build payload strictly using confirmed columns to prevent 400 Bad Request
+      const buildSafeSupabasePayload = useCallback(
+        (rawBooking) => {
+          const corePayload = {
+            room_name: rawBooking.room_name,
+            title: rawBooking.title,
+            booked_by: rawBooking.booked_by,
+            user_uid: rawBooking.user_uid,
+            booking_date: rawBooking.booking_date,
+            start_time: rawBooking.start_time,
+            end_time: rawBooking.end_time
+          };
+
+          if (Array.isArray(detectedColumns)) {
+            if (detectedColumns.includes('guests')) {
+              corePayload.guests = rawBooking.guests;
+            }
+            if (detectedColumns.includes('notes')) {
+              corePayload.notes = rawBooking.notes;
+            }
+          }
+
+          return corePayload;
+        },
+        [detectedColumns]
+      );
+
+      // Insert event automatically to Google Calendar API v3 or Apps Script webhook
+      const syncToGoogleCalendarDirect = useCallback(
+        async ({ roomName, title, bookingDate, startTime, endTime, guests, notes, bookedBy }) => {
+          const startDateTime = buildWitaIsoString(bookingDate, startTime);
+          const endDateTime = buildWitaIsoString(bookingDate, endTime);
+
+          const descParts = [];
+          if (bookedBy) descParts.push(`Booked by: ${bookedBy}`);
+          if (Array.isArray(guests) && guests.length > 0) {
+            descParts.push(`Guests: ${guests.join(', ')}`);
+          }
+          if (notes) descParts.push(`Notes: ${notes}`);
+
+          let apiSynced = false;
+          if (providerToken) {
+            try {
+              const apiRes = await fetch(
+                `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(
+                  GOOGLE_CALENDAR_ID
+                )}/events`,
+                {
+                  method: 'POST',
+                  headers: {
+                    Authorization: `Bearer ${providerToken}`,
+                    'Content-Type': 'application/json'
+                  },
+                  body: JSON.stringify({
+                    summary: `[${roomName}] ${title}`,
+                    location: roomName,
+                    description: descParts.join('\n'),
+                    start: { dateTime: startDateTime, timeZone: 'Asia/Makassar' },
+                    end: { dateTime: endDateTime, timeZone: 'Asia/Makassar' },
+                    attendees: Array.isArray(guests) ? guests.map((email) => ({ email })) : []
+                  })
+                }
+              );
+              if (apiRes.ok) {
+                apiSynced = true;
+              } else if (apiRes.status === 401 || apiRes.status === 403) {
+                // Clear invalid/expired Google OAuth provider token so subsequent submits skip 401
+                setProviderToken('');
+                try {
+                  sessionStorage.removeItem('vivre_gcal_provider_token');
+                } catch (_) {}
+              }
+            } catch (apiErr) {
+              console.warn('Direct Google Calendar API insert error:', apiErr);
+            }
+          }
+
+          let webhookUnauthorized = false;
+          try {
+            webhookUnauthorized = sessionStorage.getItem('vivre_gcal_webhook_401') === '1';
+          } catch (_) {}
+
+          // Send to Google Apps Script webhook (/exec) when not already known to return 401
+          if (DEFAULT_GCAL_WEBHOOK_URL && !webhookUnauthorized) {
+            let hookRejected401 = false;
+            try {
+              const hookRes = await fetch(DEFAULT_GCAL_WEBHOOK_URL, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'text/plain;charset=utf-8'
+                },
+                body: JSON.stringify({
+                  calendarId: GOOGLE_CALENDAR_ID,
+                  event: {
+                    summary: `[${roomName}] ${title}`,
+                    location: roomName,
+                    description: descParts.join('\n'),
+                    start: { dateTime: startDateTime, timeZone: 'Asia/Makassar' },
+                    end: { dateTime: endDateTime, timeZone: 'Asia/Makassar' },
+                    guests: guests || [],
+                    bookedBy: bookedBy || ''
+                  }
+                })
+              });
+
+              if (hookRes.status === 401 || hookRes.status === 403) {
+                hookRejected401 = true;
+                try {
+                  sessionStorage.setItem('vivre_gcal_webhook_401', '1');
+                } catch (_) {}
+              } else if (hookRes.ok || hookRes.type === 'opaque') {
+                setCalendarReloadKey((k) => k + 1);
+                return { synced: true, method: apiSynced ? 'api+webhook' : 'webhook' };
+              }
+            } catch (hookErr) {
+              // Skip no-cors fallback if the webhook endpoint already returned 401/403
+              if (!hookRejected401) {
+                try {
+                  await fetch(DEFAULT_GCAL_WEBHOOK_URL, {
+                    method: 'POST',
+                    mode: 'no-cors',
+                    headers: {
+                      'Content-Type': 'text/plain;charset=utf-8'
+                    },
+                    body: JSON.stringify({
+                      calendarId: GOOGLE_CALENDAR_ID,
+                      event: {
+                        summary: `[${roomName}] ${title}`,
+                        location: roomName,
+                        description: descParts.join('\n'),
+                        start: { dateTime: startDateTime, timeZone: 'Asia/Makassar' },
+                        end: { dateTime: endDateTime, timeZone: 'Asia/Makassar' },
+                        guests: guests || [],
+                        bookedBy: bookedBy || ''
+                      }
+                    })
+                  });
+                } catch (_) {}
+              }
+            }
+          }
+
+          if (apiSynced) {
+            setCalendarReloadKey((k) => k + 1);
+            return { synced: true, method: 'api' };
+          }
+
+          return { synced: false, method: 'none' };
+        },
+        [providerToken]
+      );
+
+      const handleCreateBooking = async (e) => {
+        e.preventDefault();
+        if (!authUser?.email) {
+          showToast('error', lang === 'en' ? 'Session expired.' : 'Sesi login berakhir.');
+          return;
+        }
+        if (!formTitle.trim()) {
+          showToast('error', lang === 'en' ? 'Event title is required.' : 'Judul agenda wajib diisi.');
+          return;
+        }
+        if (formEndTime <= formStartTime) {
+          showToast(
+            'error',
+            lang === 'en' ? 'End time must be after start time.' : 'Jam selesai harus setelah jam mulai.'
+          );
+          return;
+        }
+        if (hasTimeConflict(formRoom, formDate, formStartTime, formEndTime)) {
+          showToast(
+            'error',
+            lang === 'en'
+              ? `Schedule conflict on ${formRoom} (${formStartTime} - ${formEndTime}).`
+              : `Jadwal bentrok di ${formRoom} (${formStartTime} - ${formEndTime}).`
+          );
+          return;
+        }
+
+        setSubmitting(true);
+        const fullRecord = {
+          id: `local-${Date.now()}`,
+          room_name: formRoom,
+          title: formTitle.trim(),
+          booked_by: authUser.email,
+          user_uid: authUser.email,
+          booking_date: formDate,
+          start_time: formStartTime,
+          end_time: formEndTime,
+          guests: selectedGuests,
+          notes: formNotes.trim()
+        };
+
+        try {
+          const payloadToSend = buildSafeSupabasePayload(fullRecord);
+          const res = await fetch(`${SUPABASE_URL}/rest/v1/room_bookings`, {
+            method: 'POST',
+            headers: {
+              apikey: SUPABASE_ANON_KEY,
+              Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+              'Content-Type': 'application/json',
+              Prefer: 'return=representation'
+            },
+            body: JSON.stringify(payloadToSend)
+          });
+
+          if (!res.ok) {
+            const errText = await res.text();
+            console.warn('room_bookings POST non-ok:', res.status, errText);
+            if (res.status === 404) {
+              setTableMissing404(true);
+            }
+            const updatedLocal = [fullRecord, ...loadLocalBookings()];
+            saveLocalBookings(updatedLocal);
+            setBookings(updatedLocal);
+          } else {
+            await fetchBookings();
+          }
+
+          const gcalResult = await syncToGoogleCalendarDirect({
+            roomName: fullRecord.room_name,
+            title: fullRecord.title,
+            bookingDate: fullRecord.booking_date,
+            startTime: fullRecord.start_time,
+            endTime: fullRecord.end_time,
+            guests: fullRecord.guests,
+            notes: fullRecord.notes,
+            bookedBy: fullRecord.booked_by
+          });
+
+          setFormTitle('');
+          setSelectedGuests([]);
+          setSelectedGuestToAdd('');
+          setFormNotes('');
+
+          if (gcalResult?.synced) {
+            showToast(
+              'success',
+              lang === 'en'
+                ? 'Booking saved & sent to Google Calendar.'
+                : 'Booking tersimpan & dikirim ke Google Calendar.'
+            );
+          } else {
+            showToast(
+              'error',
+              lang === 'en'
+                ? 'Booking saved, but Google Calendar rejected write access (check Apps Script "Who has access: Anyone" or calendar permission).'
+                : 'Booking tersimpan, tetapi Google Calendar menolak akses tulis (cek Apps Script "Who has access: Anyone" atau izin kalender).'
+            );
+          }
+        } catch (err) {
+          console.error('Booking submit error:', err);
+          const updatedLocal = [fullRecord, ...loadLocalBookings()];
+          saveLocalBookings(updatedLocal);
+          setBookings(updatedLocal);
+          showToast(
+            'success',
+            lang === 'en' ? 'Booking saved locally.' : 'Booking tersimpan secara lokal.'
+          );
+        } finally {
+          setSubmitting(false);
+        }
+      };
+
+      const requestDeleteBooking = (item) => {
+        if (!item) return;
+        if (!isBookingCreator(item, authUser?.email)) {
+          showToast(
+            'error',
+            lang === 'en'
+              ? 'Only the booking creator can delete this booking.'
+              : 'Hanya pembuat booking yang dapat menghapus jadwal ini.'
+          );
+          return;
+        }
+        setPendingDeleteBooking(item);
+      };
+
+      const confirmDeleteBooking = async () => {
+        const item = pendingDeleteBooking;
+        if (!item) return;
+
+        if (!isBookingCreator(item, authUser?.email)) {
+          setPendingDeleteBooking(null);
+          showToast(
+            'error',
+            lang === 'en'
+              ? 'Only the booking creator can delete this booking.'
+              : 'Hanya pembuat booking yang dapat menghapus jadwal ini.'
+          );
+          return;
+        }
+
+        setDeletingBookingId(item.id || 'selected');
+        const isLocal = String(item.id || '').startsWith('local-');
+
+        try {
+          if (isLocal) {
+            const nextLocal = loadLocalBookings().filter((b) => b.id !== item.id);
+            saveLocalBookings(nextLocal);
+            setBookings((prev) => prev.filter((b) => b.id !== item.id));
+            showToast('success', lang === 'en' ? 'Booking removed.' : 'Booking dihapus.');
+            return;
+          }
+
+          const res = await fetch(
+            `${SUPABASE_URL}/rest/v1/room_bookings?id=eq.${encodeURIComponent(item.id)}`,
+            {
+              method: 'DELETE',
+              headers: {
+                apikey: SUPABASE_ANON_KEY,
+                Authorization: `Bearer ${SUPABASE_ANON_KEY}`
+              }
+            }
+          );
+          if (!res.ok) {
+            showToast(
+              'error',
+              lang === 'en' ? `Failed to delete (${res.status}).` : `Gagal menghapus (${res.status}).`
+            );
+            return;
+          }
+          showToast('success', lang === 'en' ? 'Booking deleted.' : 'Booking dihapus.');
+          await fetchBookings();
+        } catch (err) {
+          console.error('Delete booking error:', err);
+          showToast(
+            'error',
+            lang === 'en' ? 'Error deleting booking.' : 'Terjadi kesalahan saat menghapus booking.'
+          );
+        } finally {
+          setDeletingBookingId(null);
+          setPendingDeleteBooking(null);
+        }
+      };
+
+      const handleCopySql = () => {
+        try {
+          const tempArea = document.createElement('textarea');
+          tempArea.value = ROOM_BOOKINGS_SQL;
+          document.body.appendChild(tempArea);
+          tempArea.select();
+          document.execCommand('copy');
+          document.body.removeChild(tempArea);
+          showToast('success', lang === 'en' ? 'SQL copied to clipboard.' : 'SQL disalin ke clipboard.');
+        } catch (_) {
+          showToast('error', lang === 'en' ? 'Copy failed.' : 'Gagal menyalin SQL.');
+        }
+      };
+
+      const filteredBookings = useMemo(() => {
+        if (selectedRoomFilter === 'ALL') return bookings;
+        return bookings.filter((b) => b.room_name === selectedRoomFilter);
+      }, [bookings, selectedRoomFilter]);
+
+      // =======================================================================
+      // LOGIN VIEW
+      // =======================================================================
+      if (!authUser) {
+        return (
+          <div className="min-h-screen bg-stone-100 flex flex-col">
+            <div className="w-full max-w-6xl mx-auto px-4 pt-4 flex justify-end">
+              <div className="inline-flex items-center rounded-full bg-white border border-stone-200 p-1 shadow-sm">
+                <button
+                  type="button"
+                  onClick={() => setLang('en')}
+                  className={`px-3 py-1 rounded-full text-xs font-bold transition ${
+                    lang === 'en' ? 'bg-stone-900 text-white' : 'text-stone-600 hover:text-stone-900'
+                  }`}
+                >
+                  EN
+                </button>
+                <span className="h-3.5 w-[1px] bg-stone-200 mx-0.5"></span>
+                <button
+                  type="button"
+                  onClick={() => setLang('id')}
+                  className={`px-3 py-1 rounded-full text-xs font-bold transition ${
+                    lang === 'id' ? 'bg-stone-900 text-white' : 'text-stone-600 hover:text-stone-900'
+                  }`}
+                >
+                  ID
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 flex items-center justify-center p-4">
+              <div className="w-full max-w-md bg-white rounded-2xl shadow-lg border border-stone-200 overflow-hidden">
+                <div className="bg-stone-900 text-white px-6 py-5 text-center">
+                  <span className="inline-block text-[11px] font-semibold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 mb-1.5">
+                    Central Kitchen & Taman Bhagawan
+                  </span>
+                  <h1 className="text-xl font-bold">
+                    {lang === 'en' ? 'Meeting Room Booking' : 'Booking Ruang Meeting'}
+                  </h1>
+                </div>
+
+                <div className="p-8 space-y-5 text-center">
+                  <p className="text-sm font-medium text-stone-600">
+                    {lang === 'en'
+                      ? 'Please sign in using your work email'
+                      : 'Silakan masuk menggunakan email kerja Anda'}
+                  </p>
+
+                  {authLoading && (
+                    <div className="rounded-lg bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-800 font-medium">
+                      {lang === 'en' ? 'Verifying work email...' : 'Memverifikasi email kerja...'}
+                    </div>
+                  )}
+
+                  {loginError && (
+                    <div className="rounded-lg bg-red-50 border border-red-200 px-3.5 py-3 text-xs text-red-700 leading-relaxed">
+                      {loginError}
+                    </div>
+                  )}
+
+                  <div className="flex flex-col items-center justify-center pt-1">
+                    <button
+                      type="button"
+                      onClick={handleGoogleSignIn}
+                      disabled={authLoading}
+                      className="inline-flex items-center justify-center gap-3 px-6 py-2.5 rounded-lg border border-stone-300 bg-white hover:bg-stone-50 disabled:opacity-60 text-stone-700 text-sm font-medium shadow-sm transition"
+                    >
+                      <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
+                        <path
+                          fill="#4285F4"
+                          d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.5-1.14 2.77-2.4 3.62v3.01h3.88c2.27-2.09 3.54-5.17 3.54-9.37z"
+                        />
+                        <path
+                          fill="#34A853"
+                          d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.01c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.26v3.11C3.23 21.3 7.28 24 12 24z"
+                        />
+                        <path
+                          fill="#FBBC05"
+                          d="M5.28 14.28c-.24-.72-.38-1.49-.38-2.28s.14-1.56.38-2.28V6.61H1.26C.46 8.21 0 10.05 0 12s.46 3.79 1.26 5.39l4.02-3.11z"
+                        />
+                        <path
+                          fill="#EA4335"
+                          d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.28 0 3.23 2.7 1.26 6.61l4.02 3.11c.95-2.85 3.6-4.97 6.72-4.97z"
+                        />
+                      </svg>
+                      <span>Sign in with Google</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      }
+
+      // =======================================================================
+      // MAIN DASHBOARD VIEW (STICKY TOP BAR + BOOKING FORM + SCHEDULE & GCAL)
+      // =======================================================================
+      const initials = (authUser.name || authUser.email || 'U')
+        .split(' ')
+        .filter(Boolean)
+        .slice(0, 2)
+        .map((part) => part[0].toUpperCase())
+        .join('');
+
+      return (
+        <div className="min-h-screen bg-stone-100 text-stone-800 pb-12">
+          {toast && (
+            <div
+              className={`fixed bottom-4 right-4 z-50 max-w-sm px-4 py-3 rounded-xl shadow-lg text-sm font-medium border ${
+                toast.type === 'success'
+                  ? 'bg-emerald-900 text-emerald-50 border-emerald-700'
+                  : 'bg-red-900 text-red-50 border-red-700'
+              }`}
+            >
+              {toast.message}
+            </div>
+          )}
+
+          {/* DELETE CONFIRMATION MODAL */}
+          {pendingDeleteBooking && (
+            <div className="fixed inset-0 z-50 bg-stone-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+              <div className="w-full max-w-md rounded-2xl bg-white border border-stone-200 shadow-xl p-6 space-y-4">
+                <div className="space-y-1.5">
+                  <h3 className="text-base font-bold text-stone-900">
+                    {lang === 'en' ? 'Confirm Delete Booking' : 'Konfirmasi Hapus Booking'}
+                  </h3>
+                  <p className="text-xs text-stone-600 leading-relaxed">
+                    {lang === 'en'
+                      ? 'Are you sure you want to delete this booking? This action cannot be undone.'
+                      : 'Apakah Anda yakin ingin menghapus booking ini? Tindakan ini tidak dapat dibatalkan.'}
+                  </p>
+                </div>
+
+                <div className="rounded-xl bg-stone-50 border border-stone-200 p-3 text-xs space-y-1">
+                  <div className="font-bold text-stone-900">{pendingDeleteBooking.title}</div>
+                  <div className="text-stone-600">
+                    {pendingDeleteBooking.room_name} • {pendingDeleteBooking.booking_date} (
+                    {(pendingDeleteBooking.start_time || '').slice(0, 5)} -{' '}
+                    {(pendingDeleteBooking.end_time || '').slice(0, 5)})
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-end gap-2.5 pt-1">
+                  <button
+                    type="button"
+                    disabled={Boolean(deletingBookingId)}
+                    onClick={() => setPendingDeleteBooking(null)}
+                    className="px-4 py-2 rounded-xl border border-stone-300 text-stone-700 hover:bg-stone-50 text-xs font-semibold transition"
+                  >
+                    {lang === 'en' ? 'Cancel' : 'Batal'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(deletingBookingId)}
+                    onClick={confirmDeleteBooking}
+                    className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-semibold transition"
+                  >
+                    {deletingBookingId
+                      ? lang === 'en'
+                        ? 'Deleting...'
+                        : 'Menghapus...'
+                      : lang === 'en'
+                      ? 'Yes, Delete'
+                      : 'Ya, Hapus'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* LOCKED / STICKY TOP BAR */}
+          <header className="sticky top-0 z-40 bg-white/95 backdrop-blur border-b border-stone-200 shadow-sm">
+            <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="inline-block w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0"></span>
+                <div className="truncate">
+                  <span className="text-xs font-bold uppercase tracking-wider text-amber-700 mr-2">
+                    Vivre Group
+                  </span>
+                  <span className="text-sm sm:text-base font-bold text-stone-900">
+                    {lang === 'en' ? 'Meeting Room Booking' : 'Booking Ruang Meeting'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3 shrink-0">
+                {/* Segmented EN | ID toggle */}
+                <div className="inline-flex items-center rounded-full bg-stone-100 border border-stone-200 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setLang('en')}
+                    className={`px-2.5 py-1 rounded-full text-xs font-bold transition ${
+                      lang === 'en'
+                        ? 'bg-white text-stone-900 shadow-xs'
+                        : 'text-stone-500 hover:text-stone-800'
+                    }`}
+                  >
+                    EN
+                  </button>
+                  <span className="h-3.5 w-[1px] bg-stone-300 mx-0.5"></span>
+                  <button
+                    type="button"
+                    onClick={() => setLang('id')}
+                    className={`px-2.5 py-1 rounded-full text-xs font-bold transition ${
+                      lang === 'id'
+                        ? 'bg-white text-stone-900 shadow-xs'
+                        : 'text-stone-500 hover:text-stone-800'
+                    }`}
+                  >
+                    ID
+                  </button>
+                </div>
+
+                <span className="h-6 w-[1px] bg-stone-200 hidden sm:inline-block"></span>
+
+                {/* Profile dropdown with Logout */}
+                <div className="relative" ref={profileMenuRef}>
+                  <button
+                    type="button"
+                    onClick={() => setProfileMenuOpen((prev) => !prev)}
+                    className="flex items-center gap-2.5 rounded-xl hover:bg-stone-50 px-2 py-1.5 transition text-left"
+                  >
+                    <div className="relative shrink-0">
+                      {authUser.picture ? (
+                        <img
+                          src={authUser.picture}
+                          alt={authUser.name}
+                          referrerPolicy="no-referrer"
+                          className="w-9 h-9 rounded-full object-cover border border-stone-200"
+                        />
+                      ) : (
+                        <div className="w-9 h-9 rounded-full bg-stone-900 text-amber-300 text-xs font-bold flex items-center justify-center">
+                          {initials}
+                        </div>
+                      )}
+                      <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-white"></span>
+                    </div>
+
+                    <div className="hidden sm:block leading-tight">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-bold text-stone-900 truncate max-w-[160px]">
+                          {authUser.name}
+                        </span>
+                        {authUser.badgeRole && (
+                          <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                            {authUser.badgeRole}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[10px] font-semibold uppercase tracking-wide text-stone-500">
+                        {authUser.department}
+                      </div>
+                    </div>
+
+                    <svg
+                      className={`w-4 h-4 text-stone-500 transition-transform ${
+                        profileMenuOpen ? 'rotate-180' : ''
+                      }`}
+                      fill="none"
+                      viewBox="0 0 24 24"
+                      stroke="currentColor"
+                    >
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                    </svg>
+                  </button>
+
+                  {profileMenuOpen && (
+                    <div className="absolute right-0 mt-2 w-56 rounded-xl bg-white border border-stone-200 shadow-lg py-1.5 z-50">
+                      <div className="px-3.5 py-2 border-b border-stone-100">
+                        <div className="text-xs font-bold text-stone-900 truncate">{authUser.name}</div>
+                        <div className="text-[11px] text-stone-500 truncate">{authUser.email}</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleLogout}
+                        className="w-full text-left px-3.5 py-2 text-xs font-semibold text-red-600 hover:bg-red-50 flex items-center gap-2 transition"
+                      >
+                        <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                          <path
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            strokeWidth={2}
+                            d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a2 2 0 01-2 2H6a2 2 0 01-2-2V7a2 2 0 012-2h5a2 2 0 012 2v1"
+                          />
+                        </svg>
+                        <span>{lang === 'en' ? 'Sign Out' : 'Keluar'}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </header>
+
+          <main className="max-w-7xl mx-auto px-4 sm:px-6 mt-6 space-y-6">
+            {tableMissing404 && (
+              <div className="rounded-2xl bg-amber-50 border border-amber-300 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                <div className="text-xs text-amber-900 leading-relaxed">
+                  <span className="font-bold">
+                    {lang === 'en'
+                      ? 'Table public.room_bookings not found in Supabase (404).'
+                      : 'Tabel public.room_bookings belum ada di Supabase (404).'}
+                  </span>{' '}
+                  {lang === 'en'
+                    ? 'Run this SQL in Supabase SQL Editor (bookings still save locally in the meantime):'
+                    : 'Jalankan SQL berikut di Supabase SQL Editor (sementara booking tetap tersimpan lokal):'}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCopySql}
+                  className="px-3 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-xs font-semibold shrink-0"
+                >
+                  {lang === 'en' ? 'Copy SQL' : 'Salin SQL'}
+                </button>
+              </div>
+            )}
+
+            {/* ROOM CARDS: clicking a card syncs both formRoom and selectedRoomFilter */}
+            <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {ROOMS.map((room) => {
+                const isSelected = formRoom === room.id;
+                return (
+                  <div
+                    key={room.id}
+                    onClick={() => {
+                      setFormRoom(room.id);
+                      setSelectedRoomFilter(room.id);
+                    }}
+                    className={`cursor-pointer rounded-2xl p-5 border transition bg-white ${
+                      isSelected
+                        ? 'border-amber-500 ring-2 ring-amber-500/20 shadow-md'
+                        : 'border-stone-200 hover:border-stone-300 shadow-sm'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider px-2.5 py-1 rounded-full bg-stone-100 text-stone-600">
+                        {room.zone}
+                      </span>
+                      <span className="text-xs font-semibold text-amber-700 bg-amber-50 px-2.5 py-1 rounded-full">
+                        {lang === 'en' ? `Capacity: ${room.capacity}` : `Kapasitas: ${room.capacity}`}
+                      </span>
+                    </div>
+                    <h2 className="text-base font-bold text-stone-900 mt-3">{room.name}</h2>
+                    <p className="text-xs text-stone-600 mt-1.5 leading-relaxed">
+                      {room.description[lang]}
+                    </p>
+                    <div className="flex flex-wrap gap-1.5 mt-3">
+                      {room.facilities[lang].map((fac) => (
+                        <span
+                          key={fac}
+                          className="text-[11px] bg-stone-100 text-stone-700 px-2 py-0.5 rounded-md"
+                        >
+                          {fac}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </section>
+
+            {/* BOOKING FORM + SCHEDULE & GOOGLE CALENDAR */}
+            <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <div className="lg:col-span-5 min-w-0 bg-white rounded-2xl border border-stone-200 shadow-sm p-5 sm:p-6 h-fit">
+                <h2 className="text-lg font-bold text-stone-900">
+                  {lang === 'en' ? 'Book a Room' : 'Buat Booking Ruang'}
+                </h2>
+                <p className="text-xs text-stone-500 mt-0.5">
+                  {lang === 'en'
+                    ? 'Automatically synced with Google Calendar.'
+                    : 'Otomatis tersinkron dengan Google Calendar.'}
+                </p>
+
+                <form onSubmit={handleCreateBooking} className="mt-4 space-y-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-stone-700 mb-1">
+                      {lang === 'en' ? 'Room' : 'Ruangan'}
+                    </label>
+                    <select
+                      value={formRoom}
+                      onChange={(e) => {
+                        const nextRoom = e.target.value;
+                        setFormRoom(nextRoom);
+                        setSelectedRoomFilter(nextRoom);
+                      }}
+                      className="w-full rounded-xl border border-stone-300 px-3 py-2.5 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    >
+                      {ROOMS.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-stone-700 mb-1">
+                      {lang === 'en' ? 'Date' : 'Tanggal'}
+                    </label>
+                    <input
+                      type="date"
+                      required
+                      value={formDate}
+                      onChange={(e) => setFormDate(e.target.value)}
+                      className="w-full rounded-xl border border-stone-300 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-stone-700 mb-1">
+                        {lang === 'en' ? 'Start Time' : 'Jam Mulai'}
+                      </label>
+                      <input
+                        type="time"
+                        required
+                        value={formStartTime}
+                        onChange={(e) => setFormStartTime(e.target.value)}
+                        className="w-full rounded-xl border border-stone-300 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-stone-700 mb-1">
+                        {lang === 'en' ? 'End Time' : 'Jam Selesai'}
+                      </label>
+                      <input
+                        type="time"
+                        required
+                        value={formEndTime}
+                        onChange={(e) => setFormEndTime(e.target.value)}
+                        className="w-full rounded-xl border border-stone-300 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-stone-700 mb-1">
+                      {lang === 'en' ? 'Meeting / Event Title' : 'Judul Rapat / Acara'}
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      placeholder={
+                        lang === 'en'
+                          ? 'e.g. Weekly Operations Sync'
+                          : 'Contoh: Rapat Koordinasi Mingguan'
+                      }
+                      value={formTitle}
+                      onChange={(e) => setFormTitle(e.target.value)}
+                      className="w-full rounded-xl border border-stone-300 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    />
+                  </div>
+
+                  {/* ADD GUESTS (only Status === "Active" emails) */}
+                  <div className="min-w-0">
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="block text-xs font-semibold text-stone-700">
+                        {lang === 'en' ? 'Add Guests' : 'Tambah Tamu (Add Guests)'}
+                      </label>
+                      {loadingGuests && (
+                        <span className="text-[11px] text-stone-400">
+                          {lang === 'en' ? 'Loading...' : 'Memuat...'}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 min-w-0">
+                      <select
+                        value={selectedGuestToAdd}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setSelectedGuestToAdd(nextVal);
+                          if (nextVal) {
+                            if (selectedGuests.includes(nextVal)) {
+                              setSelectedGuestToAdd('');
+                              return;
+                            }
+                            if (selectedGuests.length >= MAX_GUESTS) {
+                              showToast(
+                                'error',
+                                lang === 'en'
+                                  ? `Maximum ${MAX_GUESTS} guests allowed.`
+                                  : `Melebihi batas maksimal (${MAX_GUESTS} tamu).`
+                              );
+                              setSelectedGuestToAdd('');
+                              return;
+                            }
+                            setSelectedGuests((prev) => [...prev, nextVal]);
+                            setSelectedGuestToAdd('');
+                          }
+                        }}
+                        className="w-full min-w-0 flex-1 truncate rounded-xl border border-stone-300 px-3 py-2.5 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      >
+                        <option value="">-- Pilih email terdaftar --</option>
+                        {activeUsers.map((u) => (
+                          <option key={u.email} value={u.email}>
+                            {u.name ? `${u.email} (${u.name})` : u.email}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {guestsError && (
+                      <p className="text-[11px] text-red-600 mt-1">{guestsError}</p>
+                    )}
+
+                    {selectedGuests.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 mt-2 max-w-full">
+                        {selectedGuests.map((guestEmail) => (
+                          <span
+                            key={guestEmail}
+                            className="inline-flex items-center gap-1.5 max-w-full text-xs bg-amber-50 text-amber-900 border border-amber-200 px-2.5 py-1 rounded-full"
+                          >
+                            <span className="truncate max-w-[200px]">{guestEmail}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveGuest(guestEmail)}
+                              className="text-amber-700 hover:text-red-600 font-bold leading-none shrink-0"
+                              aria-label={`Remove ${guestEmail}`}
+                            >
+                              ×
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-stone-700 mb-1">
+                      {lang === 'en' ? 'Notes (Optional)' : 'Catatan (Opsional)'}
+                    </label>
+                    <textarea
+                      rows="2"
+                      placeholder={
+                        lang === 'en'
+                          ? 'Room setup or additional details...'
+                          : 'Kebutuhan setup ruangan atau catatan tambahan...'
+                      }
+                      value={formNotes}
+                      onChange={(e) => setFormNotes(e.target.value)}
+                      className="w-full rounded-xl border border-stone-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="w-full py-2.5 px-4 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-sm font-semibold transition shadow-sm"
+                  >
+                    {submitting
+                      ? lang === 'en'
+                        ? 'Saving...'
+                        : 'Menyimpan...'
+                      : lang === 'en'
+                      ? 'Confirm Booking'
+                      : 'Simpan Booking'}
+                  </button>
+                </form>
+              </div>
+
+              {/* SCHEDULE & EMBEDDED GOOGLE CALENDAR (Room filter only) */}
+              <div className="lg:col-span-7 min-w-0 bg-white rounded-2xl border border-stone-200 shadow-sm p-5 sm:p-6 space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-4 border-b border-stone-200">
+                  <div>
+                    <h2 className="text-lg font-bold text-stone-900">
+                      {lang === 'en' ? 'Room Schedule' : 'Jadwal Ruangan'}
+                    </h2>
+                    <p className="text-xs text-stone-500">
+                      {lang === 'en'
+                        ? 'Filtered by room with Google Calendar view'
+                        : 'Difilter berdasarkan ruangan beserta tampilan Google Calendar'}
+                    </p>
+                  </div>
+
+                  <select
+                    value={selectedRoomFilter}
+                    onChange={(e) => setSelectedRoomFilter(e.target.value)}
+                    className="rounded-xl border border-stone-300 px-3 py-2 text-xs font-semibold bg-white text-stone-800 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                  >
+                    <option value="ALL">
+                      {lang === 'en' ? 'All Rooms' : 'Semua Ruangan'}
+                    </option>
+                    {ROOMS.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Bookings list for selected room */}
+                {loadingBookings ? (
+                  <div className="py-6 text-center text-xs text-stone-500">
+                    {lang === 'en' ? 'Loading bookings...' : 'Memuat data booking...'}
+                  </div>
+                ) : filteredBookings.length > 0 ? (
+                  <div className="space-y-2.5">
+                    {filteredBookings.map((item) => {
+                      const canDelete = isBookingCreator(item, authUser?.email);
+                      return (
+                        <div
+                          key={item.id || `${item.booking_date}-${item.start_time}-${item.title}`}
+                          className="rounded-xl border border-stone-200 p-3.5 hover:bg-stone-50/80 transition flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5"
+                        >
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-xs font-bold text-amber-800 bg-amber-50 px-2 py-0.5 rounded-md">
+                                {item.room_name}
+                              </span>
+                              <span className="text-xs text-stone-500">
+                                {item.booking_date} • {(item.start_time || '').slice(0, 5)} -{' '}
+                                {(item.end_time || '').slice(0, 5)}
+                              </span>
+                            </div>
+                            <h3 className="text-sm font-bold text-stone-900">{item.title}</h3>
+                            {item.booked_by && (
+                              <p className="text-xs text-stone-500">
+                                {lang === 'en' ? 'Booked by' : 'Dipesan oleh'}: {item.booked_by}
+                              </p>
+                            )}
+                            {Array.isArray(item.guests) && item.guests.length > 0 && (
+                              <p className="text-xs text-stone-600">
+                                {lang === 'en' ? 'Guests' : 'Tamu'}: {item.guests.join(', ')}
+                              </p>
+                            )}
+                            {item.notes && (
+                              <p className="text-xs text-stone-600 bg-stone-100 rounded-lg px-2.5 py-1">
+                                {item.notes}
+                              </p>
+                            )}
+                          </div>
+
+                          {canDelete && (
+                            <div className="flex items-center gap-2 self-start sm:self-center shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => requestDeleteBooking(item)}
+                                className="px-2.5 py-1.5 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 text-xs font-semibold transition"
+                              >
+                                {lang === 'en' ? 'Delete' : 'Hapus'}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : null}
+
+                {/* Google Calendar Embed */}
+                <div className="rounded-xl overflow-hidden border border-stone-200 bg-stone-50">
+                  <iframe
+                    key={`${selectedRoomFilter}-${calendarReloadKey}`}
+                    src={GOOGLE_CALENDAR_EMBED_URL}
+                    title="Google Calendar - Meeting Room Booking"
+                    style={{ border: 0 }}
+                    className="w-full h-[540px] block"
+                    frameBorder="0"
+                    scrolling="no"
+                  ></iframe>
+                </div>
+              </div>
+            </section>
+          </main>
+        </div>
+      );
+    }
+
+    const rootContainer = document.getElementById('root');
+    if (rootContainer && ReactDOMLib && ReactLib) {
+      ReactDOMLib.createRoot(rootContainer).render(<App />);
+    }
+  </script>
+</body>
+</html>
