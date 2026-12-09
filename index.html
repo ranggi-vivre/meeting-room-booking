@@ -127,14 +127,107 @@ using (true);`;
       }
     ];
 
+    // =========================================================================
+    // STALE SUPABASE SESSION & HASH CLEANUP (PREVENTS OLD PROJECT DNS ERRORS)
+    // =========================================================================
+    function decodeJwtPayload(token) {
+      try {
+        const parts = String(token || '').split('.');
+        if (parts.length < 2) return null;
+        const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+        return JSON.parse(atob(padded));
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function purgeStaleSupabaseArtifacts() {
+      try {
+        const currentHost = new URL(SUPABASE_URL).hostname;
+        const currentProjectRef = currentHost.split('.')[0];
+
+        // 1. Remove localStorage auth tokens belonging to older Supabase project refs
+        //    (such as sb-lifotlzjgcjbpkiivwrc-auth-token)
+        const localKeys = Object.keys(localStorage);
+        localKeys.forEach((key) => {
+          if (key.startsWith('sb-') && !key.startsWith(`sb-${currentProjectRef}-`)) {
+            localStorage.removeItem(key);
+          }
+        });
+
+        // 2. Remove sessionStorage auth keys belonging to older Supabase project refs
+        const sessionKeys = Object.keys(sessionStorage);
+        sessionKeys.forEach((key) => {
+          if (key.startsWith('sb-') && !key.startsWith(`sb-${currentProjectRef}-`)) {
+            sessionStorage.removeItem(key);
+          }
+        });
+
+        // 3. Validate URL hash access_token issuer so stale redirects from old projects
+        //    are immediately discarded before Supabase SDK or fetch('/auth/v1/user') runs
+        const hash = window.location.hash || '';
+        if (hash.includes('access_token=')) {
+          const params = new URLSearchParams(hash.replace(/^#/, ''));
+          const hashToken = params.get('access_token');
+          const payload = decodeJwtPayload(hashToken);
+          if (payload?.iss && !String(payload.iss).includes(currentHost)) {
+            window.history.replaceState(null, '', window.location.pathname + window.location.search);
+          }
+        }
+      } catch (cleanupErr) {
+        console.warn('Supabase storage cleanup warning:', cleanupErr);
+      }
+    }
+
+    // Run cleanup immediately BEFORE creating the Supabase client
+    purgeStaleSupabaseArtifacts();
+
+    // Intercept any stray request targeting the decommissioned Supabase domain
+    // and transparently rewrite it to the active SUPABASE_URL
+    if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
+      const originalFetch = window.fetch.bind(window);
+      const LegacyHost = 'lifotlzjgcjbpkiivwrc.supabase.co';
+      const ActiveHost = new URL(SUPABASE_URL).hostname;
+      window.fetch = function (input, init) {
+        try {
+          if (typeof input === 'string' && input.includes(LegacyHost)) {
+            return originalFetch(input.replace(LegacyHost, ActiveHost), init);
+          }
+          if (input instanceof Request && input.url.includes(LegacyHost)) {
+            const rewrittenUrl = input.url.replace(LegacyHost, ActiveHost);
+            return originalFetch(new Request(rewrittenUrl, input), init);
+          }
+        } catch (_) {}
+        return originalFetch(input, init);
+      };
+    }
+
     const supabaseClient =
       window.supabase && typeof window.supabase.createClient === 'function'
-        ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY)
+        ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+            auth: {
+              persistSession: true,
+              autoRefreshToken: true,
+              // Handled manually in initSession to prevent unhandled _getSessionFromURL errors
+              detectSessionInUrl: false
+            }
+          })
         : null;
 
     // =========================================================================
     // HELPER FUNCTIONS
     // =========================================================================
+    function isNetworkOrDnsError(err) {
+      const msg = String(err?.message || err || '').toLowerCase();
+      return (
+        msg.includes('failed to fetch') ||
+        msg.includes('networkerror') ||
+        msg.includes('err_name_not_resolved') ||
+        msg.includes('load failed')
+      );
+    }
+
     function getTodayDateString() {
       const now = new Date();
       const yyyy = now.getFullYear();
@@ -178,8 +271,11 @@ using (true);`;
       return ownerCandidates.includes(userEmail);
     }
 
+    // =========================================================================
+    // MAIN APPLICATION COMPONENT
+    // =========================================================================
     function App() {
-      const [lang, setLang] = useState('en');
+      const [lang, setLang] = useState('id');
       const [authUser, setAuthUser] = useState(null);
       const [providerToken, setProviderToken] = useState('');
       const [authLoading, setAuthLoading] = useState(true);
@@ -322,7 +418,11 @@ using (true);`;
         } catch (err) {
           console.error('Error loading active users:', err);
           setGuestsError(
-            lang === 'en'
+            isNetworkOrDnsError(err)
+              ? lang === 'en'
+                ? `Cannot reach Supabase server (${new URL(SUPABASE_URL).hostname}). Check if project is active.`
+                : `Server Supabase (${new URL(SUPABASE_URL).hostname}) tidak dapat dijangkau. Pastikan proyek Supabase berstatus Active.`
+              : lang === 'en'
               ? 'Error loading registered emails.'
               : 'Terjadi kesalahan saat memuat email terdaftar.'
           );
@@ -424,6 +524,17 @@ using (true);`;
             };
           } catch (err) {
             console.error('Error verifying user:', err);
+            if (isNetworkOrDnsError(err)) {
+              const host = new URL(SUPABASE_URL).hostname;
+              return {
+                allowed: false,
+                networkUnreachable: true,
+                error:
+                  lang === 'en'
+                    ? `Cannot resolve or reach ${host}. Please ensure your Supabase project is Active (not paused) and clear browser cache.`
+                    : `Tidak dapat menjangkau ${host} (ERR_NAME_NOT_RESOLVED). Pastikan proyek Supabase aktif (tidak ter-pause) dan lakukan hard-refresh browser.`
+              };
+            }
             return {
               allowed: false,
               error:
@@ -448,7 +559,9 @@ using (true);`;
             setLoginError(result.error);
             try {
               sessionStorage.removeItem('vivre_room_auth_user');
-              if (supabaseClient) await supabaseClient.auth.signOut();
+              if (supabaseClient && !result.networkUnreachable) {
+                await supabaseClient.auth.signOut();
+              }
             } catch (_) {}
             return;
           }
@@ -476,7 +589,7 @@ using (true);`;
         [verifyRegisteredUser]
       );
 
-      // Restore session or process OAuth callback
+      // Restore session or process OAuth callback safely
       useEffect(() => {
         let isMounted = true;
         let authSub = null;
@@ -489,24 +602,30 @@ using (true);`;
         const initSession = async () => {
           setAuthLoading(true);
           try {
+            const currentHost = new URL(SUPABASE_URL).hostname;
+
             if (supabaseClient) {
-              const { data: sData } = await supabaseClient.auth.getSession();
-              const session = sData?.session;
-              if (isMounted && session?.user?.email) {
-                if (window.location.hash.includes('access_token=')) {
-                  window.history.replaceState(null, '', window.location.pathname + window.location.search);
+              try {
+                const { data: sData } = await supabaseClient.auth.getSession();
+                const session = sData?.session;
+                if (isMounted && session?.user?.email) {
+                  if (window.location.hash.includes('access_token=')) {
+                    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+                  }
+                  await completeLoginWithUser(
+                    session.user.email,
+                    {
+                      picture:
+                        session.user.user_metadata?.avatar_url ||
+                        session.user.user_metadata?.picture ||
+                        ''
+                    },
+                    session.provider_token || ''
+                  );
+                  return;
                 }
-                await completeLoginWithUser(
-                  session.user.email,
-                  {
-                    picture:
-                      session.user.user_metadata?.avatar_url ||
-                      session.user.user_metadata?.picture ||
-                      ''
-                  },
-                  session.provider_token || ''
-                );
-                return;
+              } catch (sessionErr) {
+                console.warn('Supabase getSession warning:', sessionErr);
               }
 
               const { data: listener } = supabaseClient.auth.onAuthStateChange(async (event, nextSession) => {
@@ -527,38 +646,77 @@ using (true);`;
               authSub = listener?.subscription;
             }
 
+            // Fallback hash parsing only if token matches current SUPABASE_URL issuer
             const hash = window.location.hash || '';
             if (hash.includes('access_token=')) {
               const params = new URLSearchParams(hash.replace(/^#/, ''));
               const accessToken = params.get('access_token');
+              const refreshToken = params.get('refresh_token') || '';
               const provToken = params.get('provider_token') || '';
-              if (accessToken) {
-                const uRes = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
-                  headers: {
-                    apikey: SUPABASE_ANON_KEY,
-                    Authorization: `Bearer ${accessToken}`
+              const payload = decodeJwtPayload(accessToken);
+              const isMatchingProject = !payload?.iss || String(payload.iss).includes(currentHost);
+
+              // Always clean URL hash so stale tokens never linger on refresh
+              window.history.replaceState(null, '', window.location.pathname + window.location.search);
+
+              if (accessToken && isMatchingProject) {
+                try {
+                  if (supabaseClient && refreshToken) {
+                    const { data: setRes } = await supabaseClient.auth.setSession({
+                      access_token: accessToken,
+                      refresh_token: refreshToken
+                    });
+                    if (isMounted && setRes?.user?.email) {
+                      await completeLoginWithUser(
+                        setRes.user.email,
+                        {
+                          picture:
+                            setRes.user.user_metadata?.avatar_url ||
+                            setRes.user.user_metadata?.picture ||
+                            ''
+                        },
+                        provToken
+                      );
+                      return;
+                    }
                   }
-                });
-                if (uRes.ok) {
-                  const uData = await uRes.json();
-                  if (isMounted && uData?.email) {
-                    window.history.replaceState(null, '', window.location.pathname + window.location.search);
-                    await completeLoginWithUser(
-                      uData.email,
-                      {
-                        picture:
-                          uData.user_metadata?.avatar_url ||
-                          uData.user_metadata?.picture ||
-                          ''
-                      },
-                      provToken
+
+                  const uRes = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+                    headers: {
+                      apikey: SUPABASE_ANON_KEY,
+                      Authorization: `Bearer ${accessToken}`
+                    }
+                  });
+                  if (uRes.ok) {
+                    const uData = await uRes.json();
+                    if (isMounted && uData?.email) {
+                      await completeLoginWithUser(
+                        uData.email,
+                        {
+                          picture:
+                            uData.user_metadata?.avatar_url ||
+                            uData.user_metadata?.picture ||
+                            ''
+                        },
+                        provToken
+                      );
+                      return;
+                    }
+                  }
+                } catch (userFetchErr) {
+                  console.warn('Auth user endpoint unreachable:', userFetchErr);
+                  if (isMounted && isNetworkOrDnsError(userFetchErr)) {
+                    setLoginError(
+                      lang === 'en'
+                        ? `Cannot reach ${currentHost}. Ensure your Supabase project is Active.`
+                        : `Tidak dapat terhubung ke ${currentHost}. Pastikan proyek Supabase aktif.`
                     );
-                    return;
                   }
                 }
               }
             }
 
+            // Check cached verified session in sessionStorage
             const savedUser = sessionStorage.getItem('vivre_room_auth_user');
             if (savedUser && isMounted) {
               const parsed = JSON.parse(savedUser);
@@ -571,6 +729,9 @@ using (true);`;
                     department: check.user.department,
                     badgeRole: check.user.badgeRole
                   });
+                } else if (isMounted && check.networkUnreachable) {
+                  // Preserve already-authenticated session locally if DNS is temporarily offline
+                  setAuthUser(parsed);
                 } else if (isMounted) {
                   sessionStorage.removeItem('vivre_room_auth_user');
                   setAuthUser(null);
@@ -589,10 +750,12 @@ using (true);`;
           isMounted = false;
           if (authSub) authSub.unsubscribe();
         };
-      }, [completeLoginWithUser, verifyRegisteredUser]);
+      }, [completeLoginWithUser, verifyRegisteredUser, lang]);
 
       const handleGoogleSignIn = async () => {
         setLoginError('');
+        purgeStaleSupabaseArtifacts();
+
         if (window.location.protocol === 'file:') {
           setLoginError(
             lang === 'en'
@@ -637,18 +800,22 @@ using (true);`;
                 const timer = setInterval(async () => {
                   if (popup.closed) {
                     clearInterval(timer);
-                    const { data: sData } = await supabaseClient.auth.getSession();
-                    if (sData?.session?.user?.email) {
-                      await completeLoginWithUser(
-                        sData.session.user.email,
-                        {
-                          picture:
-                            sData.session.user.user_metadata?.avatar_url ||
-                            sData.session.user.user_metadata?.picture ||
-                            ''
-                        },
-                        sData.session.provider_token || ''
-                      );
+                    try {
+                      const { data: sData } = await supabaseClient.auth.getSession();
+                      if (sData?.session?.user?.email) {
+                        await completeLoginWithUser(
+                          sData.session.user.email,
+                          {
+                            picture:
+                              sData.session.user.user_metadata?.avatar_url ||
+                              sData.session.user.user_metadata?.picture ||
+                              ''
+                          },
+                          sData.session.provider_token || ''
+                        );
+                      }
+                    } catch (pollErr) {
+                      console.warn('OAuth popup session check error:', pollErr);
                     }
                   }
                 }, 800);
@@ -663,9 +830,33 @@ using (true);`;
         } catch (err) {
           console.error('Google OAuth failed:', err);
           setLoginError(
-            lang === 'en' ? 'Unable to start Google Sign-In.' : 'Gagal memulai login Google.'
+            isNetworkOrDnsError(err)
+              ? lang === 'en'
+                ? `Cannot connect to ${new URL(SUPABASE_URL).hostname}. Make sure the Supabase project is Active.`
+                : `Tidak dapat terhubung ke ${new URL(SUPABASE_URL).hostname}. Pastikan proyek Supabase berstatus Active.`
+              : lang === 'en'
+              ? 'Unable to start Google Sign-In.'
+              : 'Gagal memulai login Google.'
           );
         }
+      };
+
+      const handleResetBrowserCache = () => {
+        purgeStaleSupabaseArtifacts();
+        try {
+          sessionStorage.removeItem('vivre_room_auth_user');
+          sessionStorage.removeItem('vivre_gcal_provider_token');
+          Object.keys(localStorage).forEach((k) => {
+            if (k.startsWith('sb-')) localStorage.removeItem(k);
+          });
+        } catch (_) {}
+        setLoginError('');
+        showToast(
+          'success',
+          lang === 'en'
+            ? 'Old session tokens cleared.'
+            : 'Cache token sesi lama berhasil dibersihkan.'
+        );
       };
 
       const handleLogout = async () => {
@@ -677,6 +868,7 @@ using (true);`;
         try {
           sessionStorage.removeItem('vivre_room_auth_user');
           sessionStorage.removeItem('vivre_gcal_provider_token');
+          purgeStaleSupabaseArtifacts();
           if (supabaseClient) {
             await supabaseClient.auth.signOut();
           }
@@ -828,7 +1020,6 @@ using (true);`;
               if (apiRes.ok) {
                 apiSynced = true;
               } else if (apiRes.status === 401 || apiRes.status === 403) {
-                // Clear invalid/expired Google OAuth provider token so subsequent submits skip 401
                 setProviderToken('');
                 try {
                   sessionStorage.removeItem('vivre_gcal_provider_token');
@@ -844,7 +1035,6 @@ using (true);`;
             webhookUnauthorized = sessionStorage.getItem('vivre_gcal_webhook_401') === '1';
           } catch (_) {}
 
-          // Send to Google Apps Script webhook (/exec) when not already known to return 401
           if (DEFAULT_GCAL_WEBHOOK_URL && !webhookUnauthorized) {
             let hookRejected401 = false;
             try {
@@ -877,7 +1067,6 @@ using (true);`;
                 return { synced: true, method: apiSynced ? 'api+webhook' : 'webhook' };
               }
             } catch (hookErr) {
-              // Skip no-cors fallback if the webhook endpoint already returned 401/403
               if (!hookRejected401) {
                 try {
                   await fetch(DEFAULT_GCAL_WEBHOOK_URL, {
@@ -1100,12 +1289,16 @@ using (true);`;
 
       const handleCopySql = () => {
         try {
-          const tempArea = document.createElement('textarea');
-          tempArea.value = ROOM_BOOKINGS_SQL;
-          document.body.appendChild(tempArea);
-          tempArea.select();
-          document.execCommand('copy');
-          document.body.removeChild(tempArea);
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(ROOM_BOOKINGS_SQL);
+          } else {
+            const tempArea = document.createElement('textarea');
+            tempArea.value = ROOM_BOOKINGS_SQL;
+            document.body.appendChild(tempArea);
+            tempArea.select();
+            document.execCommand('copy');
+            document.body.removeChild(tempArea);
+          }
           showToast('success', lang === 'en' ? 'SQL copied to clipboard.' : 'SQL disalin ke clipboard.');
         } catch (_) {
           showToast('error', lang === 'en' ? 'Copy failed.' : 'Gagal menyalin SQL.');
@@ -1123,6 +1316,18 @@ using (true);`;
       if (!authUser) {
         return (
           <div className="min-h-screen bg-stone-100 flex flex-col">
+            {toast && (
+              <div
+                className={`fixed bottom-4 right-4 z-50 max-w-sm px-4 py-3 rounded-xl shadow-lg text-sm font-medium border ${
+                  toast.type === 'success'
+                    ? 'bg-emerald-900 text-emerald-50 border-emerald-700'
+                    : 'bg-red-900 text-red-50 border-red-700'
+                }`}
+              >
+                {toast.message}
+              </div>
+            )}
+
             <div className="w-full max-w-6xl mx-auto px-4 pt-4 flex justify-end">
               <div className="inline-flex items-center rounded-full bg-white border border-stone-200 p-1 shadow-sm">
                 <button
@@ -1172,12 +1377,19 @@ using (true);`;
                   )}
 
                   {loginError && (
-                    <div className="rounded-lg bg-red-50 border border-red-200 px-3.5 py-3 text-xs text-red-700 leading-relaxed">
-                      {loginError}
+                    <div className="rounded-lg bg-red-50 border border-red-200 px-3.5 py-3 text-xs text-red-700 leading-relaxed space-y-2">
+                      <div>{loginError}</div>
+                      <button
+                        type="button"
+                        onClick={handleResetBrowserCache}
+                        className="inline-flex items-center justify-center px-3 py-1 rounded-md bg-white border border-red-200 text-red-700 hover:bg-red-100 font-semibold text-[11px] transition"
+                      >
+                        {lang === 'en' ? 'Clear Old Session Cache' : 'Bersihkan Cache Sesi Lama'}
+                      </button>
                     </div>
                   )}
 
-                  <div className="flex flex-col items-center justify-center pt-1">
+                  <div className="flex flex-col items-center justify-center pt-1 gap-3">
                     <button
                       type="button"
                       onClick={handleGoogleSignIn}
@@ -1204,6 +1416,10 @@ using (true);`;
                       </svg>
                       <span>Sign in with Google</span>
                     </button>
+
+                    <div className="text-[11px] text-stone-400 space-y-0.5">
+                      <div>Endpoint: {new URL(SUPABASE_URL).hostname} (v2.1)</div>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1610,7 +1826,9 @@ using (true);`;
                         }}
                         className="w-full min-w-0 flex-1 truncate rounded-xl border border-stone-300 px-3 py-2.5 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-amber-500"
                       >
-                        <option value="">-- Pilih email terdaftar --</option>
+                        <option value="">
+                          {lang === 'en' ? '-- Select registered email --' : '-- Pilih email terdaftar --'}
+                        </option>
                         {activeUsers.map((u) => (
                           <option key={u.email} value={u.email}>
                             {u.name ? `${u.email} (${u.name})` : u.email}
