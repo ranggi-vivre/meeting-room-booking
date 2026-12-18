@@ -186,7 +186,108 @@ using (true);`;
       }
     }
 
+    const GCAL_TOKEN_STORAGE_KEY = 'vivre_gcal_oauth_token_v2';
+
+    function saveStoredProviderToken(token, expiresInSec = 3500) {
+      if (!token) return;
+      const ttl = Math.max(300, Number(expiresInSec) || 3500) * 1000;
+      const payload = JSON.stringify({
+        token: String(token),
+        expiresAt: Date.now() + ttl
+      });
+      try {
+        localStorage.setItem(GCAL_TOKEN_STORAGE_KEY, payload);
+      } catch (_) {}
+      try {
+        sessionStorage.setItem('vivre_gcal_provider_token', String(token));
+      } catch (_) {}
+    }
+
+    function loadValidStoredProviderToken() {
+      try {
+        const raw = localStorage.getItem(GCAL_TOKEN_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed?.token && Number(parsed.expiresAt || 0) > Date.now() + 30000) {
+            return String(parsed.token);
+          }
+          localStorage.removeItem(GCAL_TOKEN_STORAGE_KEY);
+        }
+      } catch (_) {}
+      try {
+        const legacy = sessionStorage.getItem('vivre_gcal_provider_token');
+        if (legacy) return String(legacy);
+      } catch (_) {}
+      return '';
+    }
+
+    function clearStoredProviderToken() {
+      try {
+        localStorage.removeItem(GCAL_TOKEN_STORAGE_KEY);
+      } catch (_) {}
+      try {
+        clearStoredProviderToken();
+      } catch (_) {}
+    }
+
     purgeStaleSupabaseArtifacts();
+
+    let INITIAL_HASH_AUTH = null;
+    let IS_OAUTH_POPUP_CALLBACK = false;
+
+    (function captureInitialOAuthHash() {
+      try {
+        const hash = window.location.hash || '';
+        const isPopupWindow =
+          Boolean(window.opener && window.opener !== window) &&
+          (window.name === 'vivre_google_oauth' || window.name === 'vivre_gcal_refresh');
+
+        if (hash.includes('access_token=') || hash.includes('provider_token=')) {
+          const params = new URLSearchParams(hash.replace(/^#/, ''));
+          const accessToken = params.get('access_token') || '';
+          const refreshToken = params.get('refresh_token') || '';
+          const providerToken = params.get('provider_token') || '';
+          const expiresIn = Number(params.get('expires_in') || 3500);
+
+          if (providerToken) {
+            saveStoredProviderToken(providerToken, expiresIn);
+          }
+
+          INITIAL_HASH_AUTH = {
+            accessToken,
+            refreshToken,
+            providerToken,
+            expiresIn
+          };
+
+          if (isPopupWindow) {
+            IS_OAUTH_POPUP_CALLBACK = true;
+            try {
+              window.opener.postMessage(
+                {
+                  type: 'VIVRE_OAUTH_RESULT',
+                  providerToken,
+                  accessToken,
+                  refreshToken,
+                  expiresIn
+                },
+                window.location.origin
+              );
+            } catch (_) {}
+            try {
+              window.history.replaceState(null, '', window.location.pathname + window.location.search);
+            } catch (_) {}
+            setTimeout(() => {
+              try {
+                window.close();
+              } catch (_) {}
+            }, 150);
+          }
+        }
+      } catch (err) {
+        console.warn('OAuth hash capture warning:', err);
+      }
+    })();
 
     if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
       const originalFetch = window.fetch.bind(window);
@@ -418,11 +519,14 @@ using (true);`;
     // Memoized Google Calendar iframe so changing room filters NEVER reloads the calendar
     const GoogleCalendarEmbed = ReactLib.memo(
       function GoogleCalendarEmbed({ reloadKey }) {
+        const embedSrc = reloadKey > 0
+          ? `${GOOGLE_CALENDAR_EMBED_URL}&pv=${reloadKey}`
+          : GOOGLE_CALENDAR_EMBED_URL;
         return (
           <div className="rounded-xl overflow-hidden border border-stone-200 bg-stone-50">
             <iframe
               key={reloadKey}
-              src={GOOGLE_CALENDAR_EMBED_URL}
+              src={embedSrc}
               title="Google Calendar - Meeting Room Booking"
               style={{ border: 0 }}
               className="w-full h-[540px] block"
@@ -441,8 +545,10 @@ using (true);`;
     function App() {
       const [lang, setLang] = useState('id');
       const [authUser, setAuthUser] = useState(null);
-      const [providerToken, setProviderToken] = useState('');
+      const [providerToken, setProviderToken] = useState(() => loadValidStoredProviderToken());
       const [authLoading, setAuthLoading] = useState(true);
+      const [deleteModalNotice, setDeleteModalNotice] = useState('');
+      const recentlyDeletedSigsRef = useRef(new Map());
       const [loginError, setLoginError] = useState('');
 
       // Top bar dropdown state
@@ -729,11 +835,10 @@ using (true);`;
             return;
           }
 
-          if (token) {
-            setProviderToken(token);
-            try {
-              sessionStorage.setItem('vivre_gcal_provider_token', token);
-            } catch (_) {}
+          const effectiveToken = token || INITIAL_HASH_AUTH?.providerToken || loadValidStoredProviderToken();
+          if (effectiveToken) {
+            setProviderToken(effectiveToken);
+            saveStoredProviderToken(effectiveToken, INITIAL_HASH_AUTH?.expiresIn || 3500);
           }
 
           const sessionUser = {
@@ -757,10 +862,26 @@ using (true);`;
         let isMounted = true;
         let authSub = null;
 
-        try {
-          const savedToken = sessionStorage.getItem('vivre_gcal_provider_token');
-          if (savedToken && isMounted) setProviderToken(savedToken);
-        } catch (_) {}
+        const initialStored = loadValidStoredProviderToken();
+        if (initialStored && isMounted) {
+          setProviderToken(initialStored);
+        }
+
+        const onWindowMessage = (ev) => {
+          if (ev.origin !== window.location.origin) return;
+          if (ev.data?.type === 'VIVRE_OAUTH_RESULT' && ev.data?.providerToken) {
+            saveStoredProviderToken(ev.data.providerToken, ev.data.expiresIn || 3500);
+            if (isMounted) setProviderToken(String(ev.data.providerToken));
+          }
+        };
+        const onWindowStorage = (ev) => {
+          if (ev.key === GCAL_TOKEN_STORAGE_KEY) {
+            const nextTok = loadValidStoredProviderToken();
+            if (isMounted && nextTok) setProviderToken(nextTok);
+          }
+        };
+        window.addEventListener('message', onWindowMessage);
+        window.addEventListener('storage', onWindowStorage);
 
         const initSession = async () => {
           setAuthLoading(true);
@@ -783,7 +904,7 @@ using (true);`;
                         session.user.user_metadata?.picture ||
                         ''
                     },
-                    session.provider_token || ''
+                    INITIAL_HASH_AUTH?.providerToken || session.provider_token || loadValidStoredProviderToken()
                   );
                   return;
                 }
@@ -907,6 +1028,8 @@ using (true);`;
         initSession();
         return () => {
           isMounted = false;
+          window.removeEventListener('message', onWindowMessage);
+          window.removeEventListener('storage', onWindowStorage);
           if (authSub) authSub.unsubscribe();
         };
       }, [completeLoginWithUser, verifyRegisteredUser, lang]);
@@ -935,7 +1058,7 @@ using (true);`;
               options: {
                 redirectTo,
                 skipBrowserRedirect: inIframe,
-                scopes: 'https://www.googleapis.com/auth/calendar.events',
+                scopes: 'https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/calendar.events',
                 queryParams: {
                   prompt: 'select_account'
                 }
@@ -1004,7 +1127,7 @@ using (true);`;
         purgeStaleSupabaseArtifacts();
         try {
           sessionStorage.removeItem('vivre_room_auth_user');
-          sessionStorage.removeItem('vivre_gcal_provider_token');
+          clearStoredProviderToken();
           Object.keys(localStorage).forEach((k) => {
             if (k.startsWith('sb-')) localStorage.removeItem(k);
           });
@@ -1026,7 +1149,7 @@ using (true);`;
         setLoginError('');
         try {
           sessionStorage.removeItem('vivre_room_auth_user');
-          sessionStorage.removeItem('vivre_gcal_provider_token');
+          clearStoredProviderToken();
           purgeStaleSupabaseArtifacts();
           if (supabaseClient) {
             await supabaseClient.auth.signOut();
@@ -1108,9 +1231,15 @@ using (true);`;
           const seenKeys = new Set();
           const merged = [];
 
+          const nowTs = Date.now();
+          recentlyDeletedSigsRef.current.forEach((ts, sig) => {
+            if (nowTs - ts > 25000) recentlyDeletedSigsRef.current.delete(sig);
+          });
+
           [...dbList, ...localList, ...gcalList].forEach((item) => {
             if (!item) return;
             const key = makeKey(item);
+            if (recentlyDeletedSigsRef.current.has(key)) return;
             if (seenKeys.has(key)) return;
             seenKeys.add(key);
             const resolvedGcalId =
@@ -1241,7 +1370,7 @@ using (true);`;
               } else if (apiRes.status === 401 || apiRes.status === 403) {
                 setProviderToken('');
                 try {
-                  sessionStorage.removeItem('vivre_gcal_provider_token');
+                  clearStoredProviderToken();
                 } catch (_) {}
               }
             } catch (apiErr) {
@@ -1296,30 +1425,12 @@ using (true);`;
                 return { synced: true, method: 'webhook', gcalEventId: createdEventId };
               }
             } catch (hookErr) {
-              if (!hookRejected401) {
-                try {
-                  await fetch(DEFAULT_GCAL_WEBHOOK_URL, {
-                    method: 'POST',
-                    mode: 'no-cors',
-                    headers: {
-                      'Content-Type': 'text/plain;charset=utf-8'
-                    },
-                    body: JSON.stringify({
-                      action: 'create',
-                      calendarId: GOOGLE_CALENDAR_ID,
-                      event: {
-                        summary: `[${roomName}] ${title}`,
-                        location: roomName,
-                        description: descParts.join('\n'),
-                        start: { dateTime: startDateTime, timeZone: 'Asia/Makassar' },
-                        end: { dateTime: endDateTime, timeZone: 'Asia/Makassar' },
-                        guests: guests || [],
-                        bookedBy: bookedBy || ''
-                      }
-                    })
-                  });
-                } catch (_) {}
-              }
+              // Note: Google Apps Script executes doPost(e) BEFORE sending its 302 redirect.
+              // Do NOT send a second no-cors POST here (that would create duplicate events!),
+              // just refresh the calendar embed.
+              console.warn('Webhook redirect CORS notice (doPost already sent):', hookErr);
+              setCalendarReloadKey((k) => k + 1);
+              return { synced: true, method: 'webhook_opaque', gcalEventId: '' };
             }
           }
 
@@ -1333,28 +1444,134 @@ using (true);`;
         [providerToken]
       );
 
-      // Delete matching event from Google Calendar API v3 and/or Apps Script webhook
+      // Acquire a fresh Google OAuth provider_token via popup when missing or expired
+      const acquireFreshGoogleProviderToken = useCallback(async (preOpenedPopup, userEmail) => {
+        if (!supabaseClient || window.location.protocol === 'file:') {
+          if (preOpenedPopup && !preOpenedPopup.closed) preOpenedPopup.close();
+          return '';
+        }
+        const popup =
+          preOpenedPopup ||
+          window.open(
+            'about:blank',
+            'vivre_gcal_refresh',
+            'width=520,height=640,menubar=no,toolbar=no,location=yes,status=no'
+          );
+        if (!popup) return '';
+
+        try {
+          popup.document.write(
+            '<!DOCTYPE html><html><body style="font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:90vh;color:#444;font-size:14px;">Menghubungkan ke Google Calendar...</body></html>'
+          );
+        } catch (_) {}
+
+        try {
+          const redirectTo = `${window.location.origin}${window.location.pathname}`;
+          const { data, error } = await supabaseClient.auth.signInWithOAuth({
+            provider: 'google',
+            options: {
+              redirectTo,
+              skipBrowserRedirect: true,
+              scopes: 'https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/calendar.events',
+              queryParams: {
+                include_granted_scopes: 'true',
+                ...(userEmail ? { login_hint: userEmail } : {})
+              }
+            }
+          });
+
+          if (error || !data?.url) {
+            try {
+              popup.close();
+            } catch (_) {}
+            return '';
+          }
+
+          popup.location.href = data.url;
+
+          return await new Promise((resolve) => {
+            let settled = false;
+            const finish = (tok) => {
+              if (settled) return;
+              settled = true;
+              window.removeEventListener('message', msgHandler);
+              clearInterval(pollTimer);
+              clearTimeout(timeoutTimer);
+              if (tok) {
+                saveStoredProviderToken(tok, 3500);
+                setProviderToken(tok);
+              }
+              resolve(tok || '');
+            };
+
+            const msgHandler = (ev) => {
+              if (ev.origin !== window.location.origin) return;
+              if (ev.data?.type === 'VIVRE_OAUTH_RESULT' && ev.data?.providerToken) {
+                finish(String(ev.data.providerToken));
+              }
+            };
+            window.addEventListener('message', msgHandler);
+
+            const pollTimer = setInterval(async () => {
+              const stored = loadValidStoredProviderToken();
+              if (stored) {
+                finish(stored);
+                return;
+              }
+              if (popup.closed) {
+                try {
+                  const { data: sData } = await supabaseClient.auth.getSession();
+                  const sTok = sData?.session?.provider_token || loadValidStoredProviderToken();
+                  finish(sTok || '');
+                } catch (_) {
+                  finish(loadValidStoredProviderToken());
+                }
+              }
+            }, 350);
+
+            const timeoutTimer = setTimeout(() => {
+              try {
+                if (!popup.closed) popup.close();
+              } catch (_) {}
+              finish(loadValidStoredProviderToken());
+            }, 45000);
+          });
+        } catch (err) {
+          console.warn('Google OAuth token refresh failed:', err);
+          try {
+            if (!popup.closed) popup.close();
+          } catch (_) {}
+          return '';
+        }
+      }, []);
+
+      // Delete ALL matching events on that date + title from Google Calendar API v3
+      // and use a 100% duplicate-proof payload (no event/start/end fields) if Apps Script fallback is called.
       const deleteFromGoogleCalendarDirect = useCallback(
-        async (item) => {
-          if (!item) return { deleted: false, reason: 'missing_item' };
-          const normalizeTitle = (val) =>
+        async (item, tokenOverride = '') => {
+          if (!item) return { deleted: false, alreadyAbsent: false, reason: 'missing_item' };
+
+          const normalizeCalendarTitle = (val) =>
             String(val || '')
-              .replace(/^\[[^\]]+\]\s*/g, '')
+              .replace(/^(\[[^\]]+\]\s*)+/g, '')
               .trim()
               .toLowerCase()
               .replace(/\s+/g, ' ');
 
           const bookingDate = String(item.booking_date || '').slice(0, 10);
           const startHM = String(item.start_time || '').slice(0, 5);
-          const targetTitle = normalizeTitle(item.title);
+          const endHM = String(item.end_time || '').slice(0, 5);
+          const targetTitle = normalizeCalendarTitle(item.title);
+          const targetRoom = String(item.room_name || '').trim().toLowerCase();
           const signature = makeBookingSignature(
             item.room_name,
             bookingDate,
             startHM,
             item.title
           );
+
           const savedMap = loadGcalEventMap();
-          let targetEventId =
+          const rawTargetId =
             item.gcal_event_id ||
             (String(item.id || '').startsWith('gcal-')
               ? String(item.id).replace(/^gcal-/, '')
@@ -1362,68 +1579,155 @@ using (true);`;
             savedMap[signature] ||
             '';
 
-          let apiDeleted = false;
-          let apiAuthFailed = false;
+          const activeToken = String(
+            tokenOverride || providerToken || loadValidStoredProviderToken() || ''
+          ).trim();
 
-          // 1. Try direct Google Calendar REST API v3 with user OAuth providerToken
-          if (providerToken) {
+          let apiDeleted = false;
+          let alreadyAbsent = false;
+          let apiAuthFailed = false;
+          let apiForbidden = false;
+          let dateSearchOk = false;
+
+          // 1. Direct Google Calendar REST API v3 (searches & deletes ALL matching events/duplicates on that date)
+          if (activeToken) {
             try {
-              if (!targetEventId && bookingDate) {
+              const idsToDelete = new Set();
+
+              if (rawTargetId) {
+                if (rawTargetId.includes('@')) {
+                  // Apps Script CalendarApp returns iCalUID ending with @google.com
+                  const icalRes = await fetch(
+                    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(
+                      GOOGLE_CALENDAR_ID
+                    )}/events?iCalUID=${encodeURIComponent(rawTargetId)}&singleEvents=true`,
+                    {
+                      method: 'GET',
+                      headers: { Authorization: `Bearer ${activeToken}` }
+                    }
+                  );
+                  if (icalRes.ok) {
+                    const icalData = await icalRes.json();
+                    (icalData?.items || []).forEach((ev) => {
+                      if (ev?.id && ev.status !== 'cancelled') idsToDelete.add(ev.id);
+                    });
+                  } else if (icalRes.status === 401) {
+                    apiAuthFailed = true;
+                  } else if (icalRes.status === 403) {
+                    apiForbidden = true;
+                  }
+                } else {
+                  idsToDelete.add(rawTargetId);
+                }
+              }
+
+              // Always search events on bookingDate to catch by title + date and clean up any duplicates
+              if (bookingDate && !apiAuthFailed) {
                 const timeMin = `${bookingDate}T00:00:00+08:00`;
                 const timeMax = `${bookingDate}T23:59:59+08:00`;
                 const searchRes = await fetch(
                   `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(
                     GOOGLE_CALENDAR_ID
-                  )}/events?singleEvents=true&timeMin=${encodeURIComponent(
+                  )}/events?singleEvents=true&maxResults=250&timeMin=${encodeURIComponent(
                     timeMin
                   )}&timeMax=${encodeURIComponent(timeMax)}`,
                   {
                     method: 'GET',
-                    headers: {
-                      Authorization: `Bearer ${providerToken}`
-                    }
+                    headers: { Authorization: `Bearer ${activeToken}` }
                   }
                 );
 
                 if (searchRes.ok) {
+                  dateSearchOk = true;
                   const searchData = await searchRes.json();
-                  if (Array.isArray(searchData?.items)) {
-                    const matchedEv = searchData.items.find((ev) => {
-                      if (!ev || ev.status === 'cancelled') return false;
-                      const parsed = detectRoomFromCalendarEvent(ev);
-                      if (!parsed) return false;
-                      const sameDate = parsed.booking_date === bookingDate;
-                      const sameTitle = normalizeTitle(parsed.title) === targetTitle;
-                      const sameStart = !startHM || parsed.start_time.slice(0, 5) === startHM;
-                      return sameDate && sameTitle && sameStart;
-                    });
-                    if (matchedEv?.id) {
-                      targetEventId = matchedEv.id;
+                  const itemsOnDate = Array.isArray(searchData?.items) ? searchData.items : [];
+                  const exactMatches = [];
+                  const dateTitleMatches = [];
+
+                  itemsOnDate.forEach((ev) => {
+                    if (!ev || ev.status === 'cancelled' || !ev.id) return;
+                    const parsed = detectRoomFromCalendarEvent(ev);
+                    const rawSummary = String(ev.summary || '').trim();
+                    const rawSummaryLower = rawSummary.toLowerCase();
+                    const evNormTitle = normalizeCalendarTitle(rawSummary);
+                    const parsedNormTitle = parsed ? normalizeCalendarTitle(parsed.title) : '';
+
+                    const sameDate = parsed
+                      ? parsed.booking_date === bookingDate
+                      : String(ev.start?.dateTime || ev.start?.date || '').startsWith(bookingDate);
+
+                    const sameTitle =
+                      Boolean(targetTitle) &&
+                      (evNormTitle === targetTitle ||
+                        parsedNormTitle === targetTitle ||
+                        (targetRoom &&
+                          (evNormTitle === `${targetRoom} - ${targetTitle}` ||
+                            evNormTitle === `${targetRoom}: ${targetTitle}`)));
+
+                    const parsedRoom = String(parsed?.room_name || '').trim().toLowerCase();
+                    const roomCompatible =
+                      !targetRoom ||
+                      !parsedRoom ||
+                      parsedRoom === targetRoom ||
+                      rawSummaryLower.includes(targetRoom);
+
+                    const sameStart =
+                      !startHM || !parsed?.start_time || parsed.start_time.slice(0, 5) === startHM;
+
+                    if (sameDate && sameTitle && roomCompatible) {
+                      dateTitleMatches.push(ev.id);
+                      if (sameStart) {
+                        exactMatches.push(ev.id);
+                      }
                     }
+                  });
+
+                  if (exactMatches.length > 0) {
+                    exactMatches.forEach((id) => idsToDelete.add(id));
+                  } else if (dateTitleMatches.length > 0) {
+                    dateTitleMatches.forEach((id) => idsToDelete.add(id));
                   }
-                } else if (searchRes.status === 401 || searchRes.status === 403) {
+                } else if (searchRes.status === 401) {
                   apiAuthFailed = true;
+                } else if (searchRes.status === 403) {
+                  apiForbidden = true;
                 }
               }
 
-              if (targetEventId) {
-                const delRes = await fetch(
-                  `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(
-                    GOOGLE_CALENDAR_ID
-                  )}/events/${encodeURIComponent(targetEventId)}`,
-                  {
-                    method: 'DELETE',
-                    headers: {
-                      Authorization: `Bearer ${providerToken}`
+              if (!apiAuthFailed && idsToDelete.size > 0) {
+                let deletedCount = 0;
+                let notFoundCount = 0;
+                for (const evId of idsToDelete) {
+                  const delRes = await fetch(
+                    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(
+                      GOOGLE_CALENDAR_ID
+                    )}/events/${encodeURIComponent(evId)}`,
+                    {
+                      method: 'DELETE',
+                      headers: { Authorization: `Bearer ${activeToken}` }
                     }
-                  }
-                );
+                  );
 
-                if (delRes.ok || delRes.status === 204 || delRes.status === 410) {
-                  apiDeleted = true;
-                } else if (delRes.status === 401 || delRes.status === 403) {
-                  apiAuthFailed = true;
+                  if (delRes.ok || delRes.status === 204 || delRes.status === 410) {
+                    deletedCount += 1;
+                  } else if (delRes.status === 404) {
+                    notFoundCount += 1;
+                  } else if (delRes.status === 401) {
+                    apiAuthFailed = true;
+                    break;
+                  } else if (delRes.status === 403) {
+                    apiForbidden = true;
+                  }
                 }
+
+                if (deletedCount > 0) {
+                  apiDeleted = true;
+                } else if (dateSearchOk && notFoundCount === idsToDelete.size && !apiForbidden) {
+                  alreadyAbsent = true;
+                }
+              } else if (!apiAuthFailed && !apiForbidden && dateSearchOk && idsToDelete.size === 0) {
+                // Confirmed via 200 OK search on bookingDate that no matching event exists on Google Calendar
+                alreadyAbsent = true;
               }
             } catch (gDelErr) {
               console.warn('Direct Google Calendar API delete error:', gDelErr);
@@ -1432,51 +1736,45 @@ using (true);`;
 
           if (apiAuthFailed) {
             setProviderToken('');
-            try {
-              sessionStorage.removeItem('vivre_gcal_provider_token');
-            } catch (_) {}
+            clearStoredProviderToken();
           }
 
-          // 2. Optional Apps Script webhook delete only when explicitly enabled via
-          // window.ENABLE_GCAL_WEBHOOK_DELETE = true (prevents accidental event recreation
-          // if the Apps Script endpoint does not handle action: "delete").
+          // 2. Duplicate-proof Apps Script fallback ONLY when REST API did not delete it.
+          // CRITICAL: Never send `event`, `start`, or `end` keys here so an older `createEvent`
+          // Apps Script deployment can NEVER accidentally create a duplicate event!
           let webhookDeleted = false;
-          const allowWebhookDelete = window.ENABLE_GCAL_WEBHOOK_DELETE !== false;
-          if (!apiDeleted && allowWebhookDelete && DEFAULT_GCAL_WEBHOOK_URL) {
-            const startDateTime = buildWitaIsoString(bookingDate, startHM);
-            const endDateTime = buildWitaIsoString(bookingDate, item.end_time);
-            const deletePayload = JSON.stringify({
+          if (!apiDeleted && !alreadyAbsent && DEFAULT_GCAL_WEBHOOK_URL) {
+            const safeDeletePayload = JSON.stringify({
               action: 'delete',
+              mode: 'delete',
+              deleteOnly: true,
               calendarId: GOOGLE_CALENDAR_ID,
-              eventId: targetEventId,
+              eventId: rawTargetId,
               booking_date: bookingDate,
               start_time: startHM,
+              end_time: endHM,
               title: item.title,
               room_name: item.room_name,
-              event: {
-                id: targetEventId,
-                summary: `[${item.room_name}] ${item.title}`,
-                title: item.title,
-                location: item.room_name,
-                booking_date: bookingDate,
-                start: { dateTime: startDateTime, timeZone: 'Asia/Makassar' },
-                end: { dateTime: endDateTime, timeZone: 'Asia/Makassar' }
-              }
+              target_summary: `[${item.room_name}] ${item.title}`
             });
 
+            const sep = DEFAULT_GCAL_WEBHOOK_URL.includes('?') ? '&' : '?';
+            const deleteHookUrl = `${DEFAULT_GCAL_WEBHOOK_URL}${sep}action=delete`;
+
             try {
-              const hookRes = await fetch(DEFAULT_GCAL_WEBHOOK_URL, {
+              const hookRes = await fetch(deleteHookUrl, {
                 method: 'POST',
                 headers: {
                   'Content-Type': 'text/plain;charset=utf-8'
                 },
-                body: deletePayload
+                body: safeDeletePayload
               });
               if (hookRes.ok) {
                 const text = await hookRes.text();
                 try {
                   const json = JSON.parse(text);
-                  webhookDeleted = json?.deleted === true || json?.ok === true;
+                  // Strict check: only accept explicit `deleted: true` (never `ok: true` alone)
+                  webhookDeleted = json?.deleted === true;
                 } catch (_) {
                   webhookDeleted = false;
                 }
@@ -1486,28 +1784,35 @@ using (true);`;
             }
           }
 
-          removeGcalEventIdForSignature(signature);
-          if (apiDeleted || webhookDeleted) {
+          if (apiDeleted || webhookDeleted || alreadyAbsent) {
+            removeGcalEventIdForSignature(signature);
             setCalendarReloadKey((k) => k + 1);
+            setTimeout(() => {
+              setCalendarReloadKey((k) => k + 1);
+            }, 1200);
           }
 
           const reason = apiDeleted
             ? 'api_deleted'
             : webhookDeleted
             ? 'webhook_deleted'
-            : !providerToken
+            : alreadyAbsent
+            ? 'already_absent'
+            : !activeToken
             ? 'missing_provider_token'
             : apiAuthFailed
             ? 'oauth_unauthorized'
-            : !targetEventId
-            ? 'event_not_found'
+            : apiForbidden
+            ? 'oauth_forbidden'
             : 'delete_failed';
 
           return {
             deleted: apiDeleted || webhookDeleted,
+            alreadyAbsent,
             apiDeleted,
             webhookDeleted,
             apiAuthFailed,
+            apiForbidden,
             reason
           };
         },
@@ -1637,68 +1942,29 @@ using (true);`;
           );
           return;
         }
+        setDeleteModalNotice('');
         setPendingDeleteBooking(item);
       };
 
-      const confirmDeleteBooking = async () => {
-        const item = pendingDeleteBooking;
-        if (!item) return;
-
-        if (!isBookingCreator(item, authUser?.email)) {
-          setPendingDeleteBooking(null);
-          showToast(
-            'error',
-            lang === 'en'
-              ? 'Only the booking creator can delete this booking.'
-              : 'Hanya pembuat booking yang dapat menghapus jadwal ini.'
-          );
-          return;
-        }
-
-        setDeletingBookingId(item.id || 'selected');
+      const removeBookingFromSupabaseAndLocal = async (item) => {
+        const targetSig = makeBookingSignature(
+          item.room_name,
+          item.booking_date,
+          item.start_time,
+          item.title
+        );
         const isLocal = String(item.id || '').startsWith('local-');
         const isGcalOnly = String(item.id || '').startsWith('gcal-');
 
-        try {
-          if (isGcalOnly) {
-            const gcalDel = await deleteFromGoogleCalendarDirect(item);
-            if (gcalDel.deleted) {
-              setBookings((prev) => prev.filter((b) => b.id !== item.id));
-              showToast(
-                'success',
-                lang === 'en'
-                  ? 'Event deleted from Google Calendar.'
-                  : 'Event berhasil dihapus dari Google Calendar.'
-              );
-            } else {
-              showToast(
-                'error',
-                lang === 'en'
-                  ? 'Failed to delete from Google Calendar. Please re-login with Google.'
-                  : 'Gagal menghapus dari Google Calendar. Silakan login ulang dengan Google.'
-              );
-            }
-            return;
-          }
+        // Always purge any matching local fallback items
+        const nextLocal = loadLocalBookings().filter(
+          (b) =>
+            b.id !== item.id &&
+            makeBookingSignature(b.room_name, b.booking_date, b.start_time, b.title) !== targetSig
+        );
+        saveLocalBookings(nextLocal);
 
-          if (isLocal) {
-            const nextLocal = loadLocalBookings().filter((b) => b.id !== item.id);
-            saveLocalBookings(nextLocal);
-            const gcalDel = await deleteFromGoogleCalendarDirect(item);
-            setBookings((prev) => prev.filter((b) => b.id !== item.id));
-            showToast(
-              'success',
-              gcalDel.deleted
-                ? lang === 'en'
-                  ? 'Booking & Google Calendar event removed.'
-                  : 'Booking & jadwal di Google Calendar berhasil dihapus.'
-                : lang === 'en'
-                ? 'Local booking removed.'
-                : 'Booking lokal berhasil dihapus.'
-            );
-            return;
-          }
-
+        if (!isLocal && !isGcalOnly && item.id) {
           const res = await fetch(
             `${SUPABASE_URL}/rest/v1/room_bookings?id=eq.${encodeURIComponent(item.id)}`,
             {
@@ -1710,54 +1976,122 @@ using (true);`;
             }
           );
           if (!res.ok) {
+            throw new Error(`Supabase DELETE failed (${res.status})`);
+          }
+        }
+
+        recentlyDeletedSigsRef.current.set(targetSig, Date.now());
+        setBookings((prev) =>
+          prev.filter(
+            (b) =>
+              b.id !== item.id &&
+              makeBookingSignature(b.room_name, b.booking_date, b.start_time, b.title) !== targetSig
+          )
+        );
+      };
+
+      const confirmDeleteBooking = async (forceListOnly = false) => {
+        const item = pendingDeleteBooking;
+        if (!item) return;
+
+        if (!isBookingCreator(item, authUser?.email)) {
+          setPendingDeleteBooking(null);
+          setDeleteModalNotice('');
+          showToast(
+            'error',
+            lang === 'en'
+              ? 'Only the booking creator can delete this booking.'
+              : 'Hanya pembuat booking yang dapat menghapus jadwal ini.'
+          );
+          return;
+        }
+
+        // Synchronously open OAuth popup on user click if Google Calendar token is missing
+        let activeToken = String(loadValidStoredProviderToken() || providerToken || '').trim();
+        let preOpenedPopup = null;
+        if (!forceListOnly && !activeToken && supabaseClient && window.location.protocol !== 'file:') {
+          preOpenedPopup = window.open(
+            'about:blank',
+            'vivre_gcal_refresh',
+            'width=520,height=640,menubar=no,toolbar=no,location=yes,status=no'
+          );
+        }
+
+        setDeletingBookingId(item.id || 'selected');
+        setDeleteModalNotice('');
+
+        try {
+          if (forceListOnly === true) {
+            await removeBookingFromSupabaseAndLocal(item);
+            setPendingDeleteBooking(null);
             showToast(
-              'error',
-              lang === 'en' ? `Failed to delete (${res.status}).` : `Gagal menghapus (${res.status}).`
+              'success',
+              lang === 'en'
+                ? 'Booking removed from list.'
+                : 'Booking berhasil dihapus dari list.'
             );
             return;
           }
 
-          const gcalDel = await deleteFromGoogleCalendarDirect(item);
-          setBookings((prev) => prev.filter((b) => b.id !== item.id));
-          const detailMap = {
-            missing_provider_token:
+          if (!activeToken && preOpenedPopup) {
+            activeToken = await acquireFreshGoogleProviderToken(preOpenedPopup, authUser?.email);
+          }
+
+          // 1. Delete from Google Calendar FIRST so list and calendar never go out of sync
+          const gcalDel = await deleteFromGoogleCalendarDirect(item, activeToken);
+
+          if (!gcalDel.deleted && !gcalDel.alreadyAbsent) {
+            if (gcalDel.reason === 'oauth_unauthorized' || gcalDel.reason === 'missing_provider_token') {
+              setDeleteModalNotice(
+                lang === 'en'
+                  ? 'Google Calendar authorization expired. Click "Yes, Delete" once more to reconnect Google Calendar and delete this event.'
+                  : 'Sesi izin Google Calendar perlu disegarkan. Klik "Ya, Hapus" sekali lagi untuk menyambungkan Google Calendar & menghapus event ini.'
+              );
+              return;
+            }
+
+            if (gcalDel.reason === 'oauth_forbidden') {
+              setDeleteModalNotice(
+                lang === 'en'
+                  ? 'Your Google account does not have write permission to this shared Google Calendar, and Apps Script delete is not deployed yet (Deploy -> Manage deployments -> Edit -> New version).'
+                  : 'Akun Google Anda belum diberi izin edit ("Make changes to events") pada Google Calendar ruangan ini, dan Apps Script belum di-update dengan Manage deployments -> Edit -> New version.'
+              );
+              return;
+            }
+
+            setDeleteModalNotice(
               lang === 'en'
-                ? 'no OAuth calendar token (sign out & sign in again)'
-                : 'token OAuth Google kosong (logout lalu login ulang)',
-            oauth_unauthorized:
-              lang === 'en'
-                ? 'OAuth token rejected (401/403)'
-                : 'token OAuth ditolak (401/403)',
-            event_not_found:
-              lang === 'en'
-                ? 'matching Google Calendar event not found'
-                : 'event yang cocok di Google Calendar tidak ditemukan',
-            delete_failed:
-              lang === 'en'
-                ? 'Google Calendar/Apps Script rejected delete'
-                : 'Google Calendar/Apps Script menolak hapus'
-          };
-          const detailText = detailMap[gcalDel.reason] || 'check OAuth scope / Apps Script delete action';
+                ? 'Could not delete from Google Calendar yet. Click "Yes, Delete" to retry or check calendar permissions.'
+                : 'Belum berhasil menghapus dari Google Calendar. Klik "Ya, Hapus" untuk mencoba lagi atau cek izin kalender.'
+            );
+            return;
+          }
+
+          // 2. Delete from Supabase & local storage after Google Calendar deletion is confirmed
+          await removeBookingFromSupabaseAndLocal(item);
+
+          setPendingDeleteBooking(null);
+          setDeleteModalNotice('');
           showToast(
-            gcalDel.deleted ? 'success' : 'error',
-            gcalDel.deleted
-              ? lang === 'en'
-                ? 'Event deleted from list and Google Calendar.'
-                : 'Event berhasil dihapus dari list dan Google Calendar.'
-              : lang === 'en'
-              ? `Event deleted from list, but Google Calendar delete failed (${detailText}).`
-              : `Event dihapus dari list, tetapi gagal dihapus di Google Calendar (${detailText}).`
+            'success',
+            lang === 'en'
+              ? 'Event deleted from list and Google Calendar.'
+              : 'Event berhasil dihapus dari list dan Google Calendar.'
           );
-          await fetchBookings();
+
+          setTimeout(() => {
+            fetchBookings();
+          }, 900);
         } catch (err) {
           console.error('Delete booking error:', err);
           showToast(
             'error',
             lang === 'en' ? 'Error deleting booking.' : 'Terjadi kesalahan saat menghapus booking.'
           );
+          setPendingDeleteBooking(null);
+          setDeleteModalNotice('');
         } finally {
           setDeletingBookingId(null);
-          setPendingDeleteBooking(null);
         }
       };
 
@@ -1956,11 +2290,30 @@ using (true);`;
                   </div>
                 </div>
 
+                {deleteModalNotice && (
+                  <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 leading-relaxed space-y-2">
+                    <div>{deleteModalNotice}</div>
+                    {!String(pendingDeleteBooking.id || '').startsWith('gcal-') && (
+                      <button
+                        type="button"
+                        disabled={Boolean(deletingBookingId)}
+                        onClick={() => confirmDeleteBooking(true)}
+                        className="underline font-semibold text-amber-900 hover:text-amber-700"
+                      >
+                        {lang === 'en' ? 'Remove from list only' : 'Hapus dari list saja'}
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 <div className="flex items-center justify-end gap-2.5 pt-1">
                   <button
                     type="button"
                     disabled={Boolean(deletingBookingId)}
-                    onClick={() => setPendingDeleteBooking(null)}
+                    onClick={() => {
+                      setDeleteModalNotice('');
+                      setPendingDeleteBooking(null);
+                    }}
                     className="px-4 py-2 rounded-xl border border-stone-300 text-stone-700 hover:bg-stone-50 text-xs font-semibold transition"
                   >
                     {lang === 'en' ? 'Cancel' : 'Batal'}
@@ -1968,7 +2321,7 @@ using (true);`;
                   <button
                     type="button"
                     disabled={Boolean(deletingBookingId)}
-                    onClick={confirmDeleteBooking}
+                    onClick={() => confirmDeleteBooking(false)}
                     className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-semibold transition"
                   >
                     {deletingBookingId
@@ -2524,7 +2877,12 @@ using (true);`;
     }
 
     const rootContainer = document.getElementById('root');
-    if (rootContainer && ReactDOMLib && ReactLib) {
+    if (IS_OAUTH_POPUP_CALLBACK) {
+      if (rootContainer) {
+        rootContainer.innerHTML =
+          '<div style="min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:Inter,sans-serif;font-size:14px;color:#44403c;">Sinkronisasi Google Calendar selesai, menutup jendela...</div>';
+      }
+    } else if (rootContainer && ReactDOMLib && ReactLib) {
       ReactDOMLib.createRoot(rootContainer).render(<App />);
     }
   </script>
