@@ -1702,15 +1702,16 @@ using (true);`;
           }
 
           const gcalDel = await deleteFromGoogleCalendarDirect(item);
+          setBookings((prev) => prev.filter((b) => b.id !== item.id));
           showToast(
             gcalDel.deleted ? 'success' : 'error',
             gcalDel.deleted
               ? lang === 'en'
-                ? 'Booking & Google Calendar event deleted.'
-                : 'Booking & jadwal di Google Calendar berhasil dihapus.'
+                ? 'Event deleted from list and Google Calendar.'
+                : 'Event berhasil dihapus dari list dan Google Calendar.'
               : lang === 'en'
-              ? 'Booking deleted from list, but Google Calendar delete failed (check OAuth scope / Apps Script delete action).'
-              : 'Booking dihapus dari list, tetapi gagal dihapus di Google Calendar (cek izin OAuth / Apps Script action delete).'
+              ? 'Event deleted from list, but Google Calendar delete failed (check OAuth scope / Apps Script delete action).'
+              : 'Event dihapus dari list, tetapi gagal dihapus di Google Calendar (cek izin OAuth / Apps Script action delete).'
           );
           await fetchBookings();
         } catch (err) {
@@ -1906,8 +1907,8 @@ using (true);`;
                   </h3>
                   <p className="text-xs text-stone-600 leading-relaxed">
                     {lang === 'en'
-                      ? 'Are you sure you want to delete this booking? It will also be removed from Google Calendar.'
-                      : 'Apakah Anda yakin ingin menghapus booking ini? Jadwal terkait juga akan dihapus dari Google Calendar.'}
+                      ? 'Are you sure you want to delete this event? It will be removed from the list and Google Calendar.'
+                      : 'Apakah benar ingin menghapus event ini? Jadwal akan langsung dihapus dari list dan Google Calendar.'}
                   </p>
                 </div>
 
