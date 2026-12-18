@@ -639,57 +639,196 @@ using (true);`;
       };
     }
 
-    // Memoized Responsive Google Calendar iframe:
-    // - Automatically scales full 7-column calendar (Sun-Sat) to fit mobile/narrow container widths without cropping or blank space
-    // - Switches smoothly between Month & Agenda view on mobile/desktop
-    // - Changing room filters NEVER reloads the calendar
+    // Memoized Responsive Google Calendar Component:
+    // - On Desktop (>= 768px): Renders the full 7-column Google Calendar iframe (width & height >= 800x600 supported natively)
+    // - On Mobile / Narrow Screens (< 768px): Replaces the broken Google mobile embed (which ignores iframe width on touch User-Agents
+    //   and forces a tiny ~220px cropped box) with a native, touch-friendly, full-width 7-column interactive WITA Calendar Grid
+    //   synced directly with all bookings, plus an optional Google Agenda tab.
+    // - Changing room filters does NOT reload the desktop Google Calendar iframe.
     const GoogleCalendarEmbed = ReactLib.memo(
-      function GoogleCalendarEmbed({ reloadKey, lang }) {
+      function GoogleCalendarEmbed({
+        reloadKey,
+        lang,
+        bookings = [],
+        selectedDate,
+        onSelectDate
+      }) {
         const wrapperRef = useRef(null);
-        const [containerWidth, setContainerWidth] = useState(0);
+        const [isMobileLayout, setIsMobileLayout] = useState(() =>
+          typeof window !== 'undefined' ? window.innerWidth < 768 : false
+        );
         const [viewMode, setViewMode] = useState('MONTH');
+        const [activeDate, setActiveDate] = useState(
+          () => selectedDate || getTodayDateString()
+        );
+        const [visibleMonth, setVisibleMonth] = useState(() => {
+          const base = selectedDate || getTodayDateString();
+          const [yy, mm] = base.split('-').map(Number);
+          return {
+            year: yy || new Date().getFullYear(),
+            month: (mm || new Date().getMonth() + 1) - 1
+          };
+        });
 
         useEffect(() => {
-          const el = wrapperRef.current;
-          if (!el) return;
+          if (selectedDate && /^\d{4}-\d{2}-\d{2}$/.test(selectedDate)) {
+            setActiveDate(selectedDate);
+          }
+        }, [selectedDate]);
 
-          const measure = () => {
-            const w = el.getBoundingClientRect().width || el.clientWidth || 0;
-            if (w > 0) setContainerWidth(Math.floor(w));
+        useEffect(() => {
+          const checkResponsive = () => {
+            const winW = typeof window !== 'undefined' ? window.innerWidth : 1024;
+            const elW =
+              wrapperRef.current?.getBoundingClientRect().width ||
+              wrapperRef.current?.clientWidth ||
+              winW;
+            // Switch to native full-width responsive calendar whenever screen < 768px or card width < 640px
+            setIsMobileLayout(winW < 768 || (elW > 0 && elW < 640));
           };
 
-          measure();
+          checkResponsive();
 
           let observer = null;
-          if (typeof ResizeObserver !== 'undefined') {
-            observer = new ResizeObserver(() => measure());
-            observer.observe(el);
+          if (typeof ResizeObserver !== 'undefined' && wrapperRef.current) {
+            observer = new ResizeObserver(checkResponsive);
+            observer.observe(wrapperRef.current);
           }
-          window.addEventListener('resize', measure);
+          window.addEventListener('resize', checkResponsive);
+          window.addEventListener('orientationchange', checkResponsive);
 
           return () => {
             if (observer) observer.disconnect();
-            window.removeEventListener('resize', measure);
+            window.removeEventListener('resize', checkResponsive);
+            window.removeEventListener('orientationchange', checkResponsive);
           };
         }, []);
 
-        // Google Calendar's internal Month grid requires ~680px minimum width so all 7 columns (Sun-Sat)
-        // render cleanly instead of collapsing into a cropped 5-column widget with whitespace on mobile.
-        const MIN_MONTH_INTERNAL_WIDTH = 680;
-        const BASE_MONTH_HEIGHT = 560;
-        const BASE_AGENDA_HEIGHT = 460;
+        const todayStr = useMemo(() => getTodayDateString(), []);
 
-        const isNarrowMonth =
-          viewMode === 'MONTH' && containerWidth > 0 && containerWidth < MIN_MONTH_INTERNAL_WIDTH;
+        const bookingsByDate = useMemo(() => {
+          const map = {};
+          (bookings || []).forEach((b) => {
+            const d = String(b?.booking_date || '').trim().slice(0, 10);
+            if (!d) return;
+            if (!map[d]) map[d] = [];
+            map[d].push(b);
+          });
+          return map;
+        }, [bookings]);
 
-        const scale = isNarrowMonth ? containerWidth / MIN_MONTH_INTERNAL_WIDTH : 1;
-        const scaledWrapperHeight = isNarrowMonth
-          ? Math.ceil(BASE_MONTH_HEIGHT * scale)
-          : viewMode === 'AGENDA'
-          ? BASE_AGENDA_HEIGHT
-          : 540;
+        const monthCells = useMemo(() => {
+          const { year, month } = visibleMonth;
+          const firstDayOfWeek = new Date(year, month, 1).getDay(); // 0 = Sun .. 6 = Sat
+          const daysInCurrent = new Date(year, month + 1, 0).getDate();
+          const daysInPrev = new Date(year, month, 0).getDate();
 
-        const calendarSrc = useMemo(() => {
+          const fmtDate = (y, m, d) => {
+            const realDate = new Date(y, m, d);
+            const ry = realDate.getFullYear();
+            const rm = String(realDate.getMonth() + 1).padStart(2, '0');
+            const rd = String(realDate.getDate()).padStart(2, '0');
+            return `${ry}-${rm}-${rd}`;
+          };
+
+          const cells = [];
+          for (let i = firstDayOfWeek - 1; i >= 0; i--) {
+            const dayNum = daysInPrev - i;
+            cells.push({
+              day: dayNum,
+              dateStr: fmtDate(year, month - 1, dayNum),
+              inMonth: false
+            });
+          }
+          for (let d = 1; d <= daysInCurrent; d++) {
+            cells.push({
+              day: d,
+              dateStr: fmtDate(year, month, d),
+              inMonth: true
+            });
+          }
+          while (cells.length % 7 !== 0 || cells.length < 35) {
+            const nextDay = cells.length - (firstDayOfWeek + daysInCurrent) + 1;
+            cells.push({
+              day: nextDay,
+              dateStr: fmtDate(year, month + 1, nextDay),
+              inMonth: false
+            });
+          }
+          return cells;
+        }, [visibleMonth]);
+
+        const monthTitle = useMemo(() => {
+          const dt = new Date(visibleMonth.year, visibleMonth.month, 1);
+          return new Intl.DateTimeFormat(lang === 'en' ? 'en-US' : 'id-ID', {
+            month: 'long',
+            year: 'numeric'
+          }).format(dt);
+        }, [visibleMonth, lang]);
+
+        const dayHeaders = useMemo(
+          () =>
+            lang === 'en'
+              ? ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+              : ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'],
+          [lang]
+        );
+
+        const getRoomDotColor = (roomName) => {
+          const lower = String(roomName || '').toLowerCase();
+          if (lower.includes('tasting')) return 'bg-emerald-500';
+          if (lower.includes('wantilan')) return 'bg-indigo-500';
+          return 'bg-amber-500';
+        };
+
+        const getRoomBadgeColor = (roomName) => {
+          const lower = String(roomName || '').toLowerCase();
+          if (lower.includes('tasting')) {
+            return 'bg-emerald-50 text-emerald-800 border-emerald-200';
+          }
+          if (lower.includes('wantilan')) {
+            return 'bg-indigo-50 text-indigo-800 border-indigo-200';
+          }
+          return 'bg-amber-50 text-amber-800 border-amber-200';
+        };
+
+        const handlePrevMonth = () => {
+          setVisibleMonth((prev) =>
+            prev.month === 0
+              ? { year: prev.year - 1, month: 11 }
+              : { year: prev.year, month: prev.month - 1 }
+          );
+        };
+
+        const handleNextMonth = () => {
+          setVisibleMonth((prev) =>
+            prev.month === 11
+              ? { year: prev.year + 1, month: 0 }
+              : { year: prev.year, month: prev.month + 1 }
+          );
+        };
+
+        const handleGoToday = () => {
+          const [yy, mm] = todayStr.split('-').map(Number);
+          setVisibleMonth({ year: yy, month: mm - 1 });
+          setActiveDate(todayStr);
+          if (typeof onSelectDate === 'function') onSelectDate(todayStr);
+        };
+
+        const handlePickDay = (dateStr) => {
+          setActiveDate(dateStr);
+          const [yy, mm] = dateStr.split('-').map(Number);
+          if (yy !== visibleMonth.year || mm - 1 !== visibleMonth.month) {
+            setVisibleMonth({ year: yy, month: mm - 1 });
+          }
+          if (typeof onSelectDate === 'function') {
+            onSelectDate(dateStr);
+          }
+        };
+
+        const selectedDayEvents = bookingsByDate[activeDate] || [];
+
+        const desktopIframeSrc = useMemo(() => {
           const params =
             viewMode === 'AGENDA'
               ? '&mode=AGENDA&showTitle=0&showPrint=0&showTabs=0&showCalendars=0&wkst=1&bgcolor=%23ffffff'
@@ -698,10 +837,11 @@ using (true);`;
         }, [viewMode]);
 
         return (
-          <div className="space-y-2.5 w-full min-w-0">
+          <div ref={wrapperRef} className="space-y-2.5 w-full min-w-0">
+            {/* View Switcher Bar */}
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] font-medium text-stone-500">
-                {lang === 'en' ? 'Calendar View' : 'Tampilan Kalender'}
+                {lang === 'en' ? 'Calendar View (WITA)' : 'Tampilan Kalender (WITA)'}
               </span>
               <div className="inline-flex items-center rounded-lg bg-stone-100 border border-stone-200 p-0.5">
                 <button
@@ -729,40 +869,247 @@ using (true);`;
               </div>
             </div>
 
-            <div
-              ref={wrapperRef}
-              style={{ height: `${scaledWrapperHeight}px` }}
-              className="relative w-full rounded-xl overflow-hidden border border-stone-200 bg-white transition-[height] duration-150"
-            >
-              <iframe
-                key={`${reloadKey}-${viewMode}`}
-                src={calendarSrc}
-                title="Google Calendar - Meeting Room Booking"
-                style={
-                  isNarrowMonth
-                    ? {
-                        border: 0,
-                        width: `${MIN_MONTH_INTERNAL_WIDTH}px`,
-                        height: `${BASE_MONTH_HEIGHT}px`,
-                        transform: `scale(${scale})`,
-                        transformOrigin: 'top left'
-                      }
-                    : {
-                        border: 0,
-                        width: '100%',
-                        height: `${scaledWrapperHeight}px`
-                      }
-                }
-                className="block max-w-none"
-                frameBorder="0"
-                scrolling={viewMode === 'AGENDA' ? 'yes' : 'no'}
-              ></iframe>
-            </div>
+            {/* MOBILE / NARROW SCREEN: Native 100% Full-Width Responsive Calendar */}
+            {isMobileLayout ? (
+              viewMode === 'MONTH' ? (
+                <div className="w-full rounded-xl border border-stone-200 bg-white overflow-hidden">
+                  {/* Month Navigation Header */}
+                  <div className="flex items-center justify-between gap-2 px-3 py-2.5 bg-stone-50 border-b border-stone-200">
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={handlePrevMonth}
+                        className="p-1.5 rounded-lg hover:bg-stone-200/70 text-stone-700 transition"
+                        aria-label="Previous month"
+                      >
+                        <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleNextMonth}
+                        className="p-1.5 rounded-lg hover:bg-stone-200/70 text-stone-700 transition"
+                        aria-label="Next month"
+                      >
+                        <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
+                        </svg>
+                      </button>
+                    </div>
+
+                    <div className="text-sm font-bold text-stone-900 capitalize truncate">
+                      {monthTitle}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleGoToday}
+                      className="px-2.5 py-1 rounded-lg border border-stone-300 bg-white hover:bg-stone-100 text-[11px] font-semibold text-stone-700 transition shrink-0"
+                    >
+                      {lang === 'en' ? 'Today' : 'Hari Ini'}
+                    </button>
+                  </div>
+
+                  {/* 7-Column Weekday Headers */}
+                  <div className="grid grid-cols-7 border-b border-stone-200 bg-stone-50/60">
+                    {dayHeaders.map((dh, idx) => (
+                      <div
+                        key={dh}
+                        className={`py-2 text-center text-[11px] font-bold uppercase tracking-wide ${
+                          idx === 0 ? 'text-red-500' : 'text-stone-500'
+                        }`}
+                      >
+                        {dh}
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* 7-Column Full-Width Day Cells */}
+                  <div className="grid grid-cols-7 divide-x divide-y divide-stone-100">
+                    {monthCells.map((cell) => {
+                      const dayEvents = bookingsByDate[cell.dateStr] || [];
+                      const isToday = cell.dateStr === todayStr;
+                      const isSelected = cell.dateStr === activeDate;
+
+                      return (
+                        <button
+                          key={cell.dateStr}
+                          type="button"
+                          onClick={() => handlePickDay(cell.dateStr)}
+                          className={`min-h-[54px] sm:min-h-[64px] p-1 flex flex-col items-center justify-between transition focus:outline-none ${
+                            isSelected
+                              ? 'bg-amber-50/90 ring-1 ring-inset ring-amber-400'
+                              : cell.inMonth
+                              ? 'bg-white hover:bg-stone-50'
+                              : 'bg-stone-50/60 text-stone-400 hover:bg-stone-100/60'
+                          }`}
+                        >
+                          <span
+                            className={`w-6 h-6 flex items-center justify-center rounded-full text-xs font-semibold ${
+                              isToday
+                                ? 'bg-amber-600 text-white font-bold shadow-sm'
+                                : isSelected
+                                ? 'text-amber-900 font-bold'
+                                : cell.inMonth
+                                ? 'text-stone-800'
+                                : 'text-stone-400'
+                            }`}
+                          >
+                            {cell.day}
+                          </span>
+
+                          {/* Event indicator dots / count */}
+                          <div className="flex items-center justify-center gap-0.5 h-3">
+                            {dayEvents.slice(0, 3).map((ev, i) => (
+                              <span
+                                key={`${cell.dateStr}-dot-${i}`}
+                                className={`w-1.5 h-1.5 rounded-full ${getRoomDotColor(
+                                  ev.room_name
+                                )}`}
+                              ></span>
+                            ))}
+                            {dayEvents.length > 3 && (
+                              <span className="text-[9px] font-bold text-stone-500 leading-none ml-0.5">
+                                +{dayEvents.length - 3}
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Room Legend + Selected Date Schedule Preview */}
+                  <div className="px-3.5 py-3 bg-stone-50 border-t border-stone-200 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500">
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <span className="inline-flex items-center gap-1">
+                          <span className="w-2 h-2 rounded-full bg-amber-500"></span>
+                          <span>CK Meeting</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+                          <span>Food Tasting</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span className="w-2 h-2 rounded-full bg-indigo-500"></span>
+                          <span>Wantilan</span>
+                        </span>
+                      </div>
+                      <a
+                        href={GOOGLE_CALENDAR_EMBED_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-semibold text-amber-700 hover:text-amber-800 underline"
+                      >
+                        {lang === 'en' ? 'Open Google Calendar ↗' : 'Buka Google Calendar ↗'}
+                      </a>
+                    </div>
+
+                    <div className="pt-2 border-t border-stone-200/80">
+                      <div className="text-xs font-bold text-stone-800 mb-1.5">
+                        {lang === 'en'
+                          ? `Schedule on ${activeDate}`
+                          : `Jadwal Tanggal ${activeDate}`}
+                      </div>
+                      {selectedDayEvents.length > 0 ? (
+                        <div className="space-y-1.5">
+                          {selectedDayEvents.map((ev, idx) => (
+                            <div
+                              key={ev.id || `${ev.booking_date}-${ev.start_time}-${idx}`}
+                              className="rounded-lg bg-white border border-stone-200 px-2.5 py-2 text-xs flex flex-col gap-0.5"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1">
+                                <span
+                                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${getRoomBadgeColor(
+                                    ev.room_name
+                                  )}`}
+                                >
+                                  {ev.room_name}
+                                </span>
+                                <span className="text-[11px] font-semibold text-stone-600">
+                                  {(ev.start_time || '').slice(0, 5)} -{' '}
+                                  {(ev.end_time || '').slice(0, 5)} WITA
+                                </span>
+                              </div>
+                              <div className="font-bold text-stone-900 break-words">
+                                {ev.title}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-stone-500 italic">
+                          {lang === 'en'
+                            ? 'No bookings on this date. Tap any date to check or pre-fill the booking form.'
+                            : 'Belum ada jadwal di tanggal ini. Ketuk tanggal mana saja untuk cek jadwal atau mengisi tanggal form.'}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                /* MOBILE AGENDA VIEW */
+                <div className="w-full rounded-xl border border-stone-200 bg-white overflow-hidden divide-y divide-stone-100 max-h-[420px] overflow-y-auto">
+                  {bookings.length > 0 ? (
+                    bookings.map((ev, idx) => (
+                      <div
+                        key={ev.id || `${ev.booking_date}-${ev.start_time}-${idx}`}
+                        className="p-3 space-y-1 hover:bg-stone-50 transition"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span className="text-xs font-bold text-stone-800">
+                            {ev.booking_date}
+                          </span>
+                          <span className="text-[11px] font-semibold text-stone-600">
+                            {(ev.start_time || '').slice(0, 5)} -{' '}
+                            {(ev.end_time || '').slice(0, 5)} WITA
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${getRoomBadgeColor(
+                              ev.room_name
+                            )}`}
+                          >
+                            {ev.room_name}
+                          </span>
+                          <span className="text-xs font-bold text-stone-900 break-words">
+                            {ev.title}
+                          </span>
+                        </div>
+                      </div>
+                    ))
+                  ) : (
+                    <div className="p-6 text-center text-xs text-stone-500">
+                      {lang === 'en' ? 'No upcoming events.' : 'Belum ada agenda terjadwal.'}
+                    </div>
+                  )}
+                </div>
+              )
+            ) : (
+              /* DESKTOP (>= 768px): Full-size Google Calendar Embed Iframe */
+              <div className="w-full rounded-xl overflow-hidden border border-stone-200 bg-stone-50">
+                <iframe
+                  key={`${reloadKey}-${viewMode}`}
+                  src={desktopIframeSrc}
+                  title="Google Calendar - Meeting Room Booking"
+                  style={{ border: 0 }}
+                  className="w-full h-[540px] block"
+                  frameBorder="0"
+                  scrolling={viewMode === 'AGENDA' ? 'yes' : 'no'}
+                ></iframe>
+              </div>
+            )}
           </div>
         );
       },
       (prevProps, nextProps) =>
-        prevProps.reloadKey === nextProps.reloadKey && prevProps.lang === nextProps.lang
+        prevProps.reloadKey === nextProps.reloadKey &&
+        prevProps.lang === nextProps.lang &&
+        prevProps.bookings === nextProps.bookings &&
+        prevProps.selectedDate === nextProps.selectedDate
     );
 
     // =========================================================================
@@ -2739,7 +3086,13 @@ using (true);`;
                 </div>
 
                 {/* Static Memoized Google Calendar Embed (never reloads when filter changes) */}
-                <GoogleCalendarEmbed reloadKey={calendarReloadKey} lang={lang} />
+                <GoogleCalendarEmbed
+                  reloadKey={calendarReloadKey}
+                  lang={lang}
+                  bookings={filteredBookings}
+                  selectedDate={formDate}
+                  onSelectDate={setFormDate}
+                />
 
                 {/* Filtered Event List BELOW Calendar */}
                 <div className="pt-4 border-t border-stone-200 space-y-3">
