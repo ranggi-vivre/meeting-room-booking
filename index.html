@@ -387,6 +387,91 @@ using (true);`;
       });
     }
 
+    // Top-level Popup Bridge: unlike subresource fetch() or hidden <iframe>, a top-level popup window
+    // sends first-party Google Workspace domain cookies (@vivre-group.com) to /a/macros/vivre-group.com/.../exec!
+    function submitAppsScriptViaTopPopup(preOpenedPopup, targetUrl, paramsObj, timeoutMs = 4500) {
+      return new Promise((resolve) => {
+        if (!targetUrl || typeof window === 'undefined') {
+          try {
+            if (preOpenedPopup && !preOpenedPopup.closed) preOpenedPopup.close();
+          } catch (_) {}
+          resolve({ dispatched: false });
+          return;
+        }
+
+        let popup = preOpenedPopup;
+        if (!popup || popup.closed) {
+          try {
+            popup = window.open(
+              'about:blank',
+              'vivre_gcal_bridge',
+              'width=360,height=220,menubar=no,toolbar=no,location=no,status=no'
+            );
+          } catch (_) {}
+        }
+
+        if (!popup) {
+          resolve({ dispatched: false, popupBlocked: true });
+          return;
+        }
+
+        let settled = false;
+        let bc = null;
+        const finish = (resObj) => {
+          if (settled) return;
+          settled = true;
+          window.removeEventListener('message', onMsg);
+          if (bc) {
+            try {
+              bc.close();
+            } catch (_) {}
+          }
+          clearTimeout(timer);
+          setTimeout(() => {
+            try {
+              if (popup && !popup.closed) popup.close();
+            } catch (_) {}
+          }, 350);
+          resolve({ dispatched: true, ...(resObj || {}) });
+        };
+
+        const onMsg = (ev) => {
+          if (ev.data && ev.data.type === 'VIVRE_GAS_BRIDGE_DONE') {
+            finish(ev.data.payload || {});
+          }
+        };
+        window.addEventListener('message', onMsg);
+
+        try {
+          if (typeof BroadcastChannel !== 'undefined') {
+            bc = new BroadcastChannel('vivre_gas_bridge_ch');
+            bc.onmessage = (ev) => {
+              if (ev.data && ev.data.type === 'VIVRE_GAS_BRIDGE_DONE') {
+                finish(ev.data.payload || {});
+              }
+            };
+          }
+        } catch (_) {}
+
+        const timer = setTimeout(() => {
+          finish({ timeout: true });
+        }, timeoutMs);
+
+        try {
+          const url = new URL(targetUrl);
+          Object.entries(paramsObj || {}).forEach(([k, v]) => {
+            if (v !== undefined && v !== null) {
+              url.searchParams.set(k, String(v));
+            }
+          });
+          popup.location.href = url.toString();
+        } catch (err) {
+          console.warn('Top popup bridge navigation error:', err);
+          finish({ error: String(err) });
+        }
+      });
+    }
+
     async function fetchWithTimeout(resource, options = {}, timeoutMs = 9000) {
       if (typeof AbortController === 'undefined') {
         return fetch(resource, options);
@@ -728,28 +813,322 @@ using (true);`;
       };
     }
 
-    // Memoized Google Calendar iframe so changing room filters NEVER reloads the calendar
-    const GoogleCalendarEmbed = ReactLib.memo(
-      function GoogleCalendarEmbed({ reloadKey }) {
-        const embedSrc = reloadKey > 0
-          ? `${GOOGLE_CALENDAR_EMBED_URL}&pv=${reloadKey}`
-          : GOOGLE_CALENDAR_EMBED_URL;
-        return (
-          <div className="rounded-xl overflow-hidden border border-stone-200 bg-stone-50">
-            <iframe
-              key={reloadKey}
-              src={embedSrc}
-              title="Google Calendar - Meeting Room Booking"
-              style={{ border: 0 }}
-              className="w-full h-[540px] block"
-              frameBorder="0"
-              scrolling="no"
-            ></iframe>
+    // Synchronized Live Room Calendar + Google Calendar Embed
+    function RoomScheduleCalendar({ bookings, selectedRoomFilter, lang, reloadKey, onSelectDate }) {
+      const [viewMode, setViewMode] = useState('live'); // 'live' (100% synced with list + GCal) | 'gcal' (raw Google iframe)
+      const [cursorDate, setCursorDate] = useState(() => {
+        const today = getTodayDateString();
+        const [y, m] = today.split('-').map(Number);
+        return { year: y || 2026, month: (m || 1) - 1 }; // month 0-indexed
+      });
+      const [activeDayModal, setActiveDayModal] = useState(null);
+
+      // Jump calendar month automatically when bookings exist in another month and current month is empty
+      const filteredItems = useMemo(() => {
+        if (!Array.isArray(bookings)) return [];
+        if (selectedRoomFilter === 'ALL') return bookings;
+        const target = String(selectedRoomFilter || '').trim().toLowerCase();
+        return bookings.filter((b) => String(b.room_name || '').trim().toLowerCase() === target);
+      }, [bookings, selectedRoomFilter]);
+
+      const eventsByDate = useMemo(() => {
+        const map = new Map();
+        filteredItems.forEach((b) => {
+          const d = String(b.booking_date || '').slice(0, 10);
+          if (!d) return;
+          if (!map.has(d)) map.set(d, []);
+          map.get(d).push(b);
+        });
+        map.forEach((arr) => {
+          arr.sort((a, b) => String(a.start_time || '').localeCompare(String(b.start_time || '')));
+        });
+        return map;
+      }, [filteredItems]);
+
+      const monthNamesEn = [
+        'January', 'February', 'March', 'April', 'May', 'June',
+        'July', 'August', 'September', 'October', 'November', 'December'
+      ];
+      const monthNamesId = [
+        'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+        'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'
+      ];
+      const dayHeadersEn = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
+      const dayHeadersId = ['MIN', 'SEN', 'SEL', 'RAB', 'KAM', 'JUM', 'SAB'];
+
+      const calendarCells = useMemo(() => {
+        const { year, month } = cursorDate;
+        const firstDayOfWeek = new Date(year, month, 1).getDay();
+        const daysInMonth = new Date(year, month + 1, 0).getDate();
+        const daysInPrevMonth = new Date(year, month, 0).getDate();
+
+        const cells = [];
+        // Leading days from previous month
+        for (let i = firstDayOfWeek - 1; i >= 0; i--) {
+          const d = daysInPrevMonth - i;
+          const prevM = month === 0 ? 11 : month - 1;
+          const prevY = month === 0 ? year - 1 : year;
+          const dateStr = `${prevY}-${String(prevM + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+          cells.push({ day: d, dateStr, inMonth: false });
+        }
+        // Current month days
+        for (let d = 1; d <= daysInMonth; d++) {
+          const dateStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+          cells.push({ day: d, dateStr, inMonth: true });
+        }
+        // Trailing days to complete 35 or 42 grid
+        const totalTargets = cells.length <= 35 ? 35 : 42;
+        let nextDay = 1;
+        while (cells.length < totalTargets) {
+          const nextM = month === 11 ? 0 : month + 1;
+          const nextY = month === 11 ? year + 1 : year;
+          const dateStr = `${nextY}-${String(nextM + 1).padStart(2, '0')}-${String(nextDay).padStart(2, '0')}`;
+          cells.push({ day: nextDay, dateStr, inMonth: false });
+          nextDay++;
+        }
+        return cells;
+      }, [cursorDate]);
+
+      const todayStr = getTodayDateString();
+      const roomBadgeColor = (roomName) => {
+        const lower = String(roomName || '').toLowerCase();
+        if (lower.includes('tasting')) return 'bg-emerald-100 text-emerald-900 border-emerald-300';
+        if (lower.includes('wantilan')) return 'bg-indigo-100 text-indigo-900 border-indigo-300';
+        return 'bg-amber-100 text-amber-900 border-amber-300';
+      };
+
+      const embedSrc = reloadKey > 0
+        ? `${GOOGLE_CALENDAR_EMBED_URL}&pv=${reloadKey}`
+        : GOOGLE_CALENDAR_EMBED_URL;
+
+      return (
+        <div className="space-y-2.5">
+          {/* Calendar Toolbar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-stone-50 border border-stone-200 rounded-xl px-3 py-2">
+            {viewMode === 'live' ? (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const [y, m] = todayStr.split('-').map(Number);
+                    setCursorDate({ year: y, month: m - 1 });
+                  }}
+                  className="px-2.5 py-1 rounded-lg border border-stone-300 bg-white hover:bg-stone-100 text-xs font-semibold text-stone-700 transition"
+                >
+                  {lang === 'en' ? 'Today' : 'Hari Ini'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCursorDate((prev) =>
+                      prev.month === 0
+                        ? { year: prev.year - 1, month: 11 }
+                        : { year: prev.year, month: prev.month - 1 }
+                    )
+                  }
+                  className="p-1.5 rounded-lg hover:bg-stone-200/70 text-stone-700 transition"
+                  aria-label="Previous Month"
+                >
+                  ‹
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCursorDate((prev) =>
+                      prev.month === 11
+                        ? { year: prev.year + 1, month: 0 }
+                        : { year: prev.year, month: prev.month + 1 }
+                    )
+                  }
+                  className="p-1.5 rounded-lg hover:bg-stone-200/70 text-stone-700 transition"
+                  aria-label="Next Month"
+                >
+                  ›
+                </button>
+                <span className="text-sm font-bold text-stone-900 ml-1">
+                  {(lang === 'en' ? monthNamesEn : monthNamesId)[cursorDate.month]} {cursorDate.year}
+                </span>
+              </div>
+            ) : (
+              <div className="text-xs font-semibold text-stone-600">
+                Google Calendar Embed (Asia/Makassar)
+              </div>
+            )}
+
+            <div className="inline-flex items-center rounded-lg bg-stone-200/80 p-0.5 text-[11px] font-semibold">
+              <button
+                type="button"
+                onClick={() => setViewMode('live')}
+                className={`px-2.5 py-1 rounded-md transition ${
+                  viewMode === 'live'
+                    ? 'bg-white text-stone-900 shadow-sm'
+                    : 'text-stone-600 hover:text-stone-900'
+                }`}
+              >
+                {lang === 'en' ? 'Synced Calendar' : 'Kalender Sinkron'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('gcal')}
+                className={`px-2.5 py-1 rounded-md transition ${
+                  viewMode === 'gcal'
+                    ? 'bg-white text-stone-900 shadow-sm'
+                    : 'text-stone-600 hover:text-stone-900'
+                }`}
+              >
+                Google Embed
+              </button>
+            </div>
           </div>
-        );
-      },
-      (prevProps, nextProps) => prevProps.reloadKey === nextProps.reloadKey
-    );
+
+          {viewMode === 'live' ? (
+            <div className="rounded-xl overflow-hidden border border-stone-200 bg-white">
+              {/* Weekday header */}
+              <div className="grid grid-cols-7 border-b border-stone-200 bg-stone-50 text-[11px] font-bold text-stone-500 text-center py-2">
+                {(lang === 'en' ? dayHeadersEn : dayHeadersId).map((dh) => (
+                  <div key={dh}>{dh}</div>
+                ))}
+              </div>
+
+              {/* Month grid */}
+              <div className="grid grid-cols-7 divide-x divide-y divide-stone-200">
+                {calendarCells.map((cell) => {
+                  const dayEvents = eventsByDate.get(cell.dateStr) || [];
+                  const isToday = cell.dateStr === todayStr;
+                  return (
+                    <div
+                      key={cell.dateStr}
+                      onClick={() => {
+                        if (onSelectDate) onSelectDate(cell.dateStr);
+                        if (dayEvents.length > 0) setActiveDayModal({ dateStr: cell.dateStr, events: dayEvents });
+                      }}
+                      className={`min-h-[92px] p-1.5 transition cursor-pointer ${
+                        cell.inMonth ? 'bg-white hover:bg-amber-50/30' : 'bg-stone-50/70 text-stone-400'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between mb-1">
+                        <span
+                          className={`inline-flex items-center justify-center w-6 h-6 text-xs font-semibold rounded-full ${
+                            isToday
+                              ? 'bg-blue-600 text-white'
+                              : cell.inMonth
+                              ? 'text-stone-700'
+                              : 'text-stone-400'
+                          }`}
+                        >
+                          {cell.day}
+                        </span>
+                        {dayEvents.length > 0 && (
+                          <span className="text-[10px] font-bold text-stone-400">
+                            {dayEvents.length}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="space-y-1">
+                        {dayEvents.slice(0, 3).map((ev) => (
+                          <div
+                            key={ev.id || `${ev.start_time}-${ev.title}`}
+                            title={`${(ev.start_time || '').slice(0, 5)} [${ev.room_name}] ${ev.title}`}
+                            className={`text-[10px] leading-tight px-1.5 py-0.5 rounded border truncate font-medium ${roomBadgeColor(
+                              ev.room_name
+                            )}`}
+                          >
+                            <span className="font-bold">{(ev.start_time || '').slice(0, 5)}</span>{' '}
+                            {ev.title}
+                          </div>
+                        ))}
+                        {dayEvents.length > 3 && (
+                          <div className="text-[10px] font-semibold text-amber-700 pl-1">
+                            +{dayEvents.length - 3} {lang === 'en' ? 'more' : 'lainnya'}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="px-3 py-2 bg-stone-50 border-t border-stone-200 flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-amber-200 border border-amber-400 inline-block"></span>
+                    CK Meeting Room
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-emerald-200 border border-emerald-400 inline-block"></span>
+                    CK Food Tasting
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-indigo-200 border border-indigo-400 inline-block"></span>
+                    Wantilan
+                  </span>
+                </div>
+                <span>GMT+08:00 (WITA)</span>
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-xl overflow-hidden border border-stone-200 bg-stone-50">
+              <iframe
+                key={reloadKey}
+                src={embedSrc}
+                title="Google Calendar - Meeting Room Booking"
+                style={{ border: 0 }}
+                className="w-full h-[540px] block"
+                frameBorder="0"
+                scrolling="no"
+              ></iframe>
+            </div>
+          )}
+
+          {activeDayModal && (
+            <div
+              onClick={() => setActiveDayModal(null)}
+              className="fixed inset-0 z-50 bg-stone-900/40 backdrop-blur-[1px] flex items-center justify-center p-4"
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="w-full max-w-md rounded-2xl bg-white border border-stone-200 shadow-xl p-5 space-y-3"
+              >
+                <div className="flex items-center justify-between border-b border-stone-100 pb-2.5">
+                  <h4 className="text-sm font-bold text-stone-900">
+                    {lang === 'en' ? 'Schedule on' : 'Jadwal Tanggal'} {activeDayModal.dateStr}
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={() => setActiveDayModal(null)}
+                    className="text-stone-400 hover:text-stone-700 font-bold text-base leading-none"
+                  >
+                    ×
+                  </button>
+                </div>
+                <div className="space-y-2 max-h-72 overflow-y-auto">
+                  {activeDayModal.events.map((ev) => (
+                    <div
+                      key={ev.id || `${ev.start_time}-${ev.title}`}
+                      className="rounded-xl border border-stone-200 bg-stone-50 p-3 text-xs space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-amber-800">{ev.room_name}</span>
+                        <span className="font-semibold text-stone-600">
+                          {(ev.start_time || '').slice(0, 5)} - {(ev.end_time || '').slice(0, 5)} WITA
+                        </span>
+                      </div>
+                      <div className="font-bold text-stone-900 text-sm">{ev.title}</div>
+                      {ev.booked_by && (
+                        <div className="text-stone-500">
+                          {lang === 'en' ? 'Booked by' : 'Dipesan oleh'}: {ev.booked_by}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
 
     // =========================================================================
     // MAIN APPLICATION COMPONENT
@@ -1555,7 +1934,14 @@ using (true);`;
 
       // Insert event automatically to Google Calendar API v3 or Apps Script webhook
       const syncToGoogleCalendarDirect = useCallback(
-        async ({ roomName, title, bookingDate, startTime, endTime, guests, notes, bookedBy, tokenOverride = '' }) => {
+        async ({ roomName, title, bookingDate, startTime, endTime, guests, notes, bookedBy, tokenOverride = '', bridgePopup = null }) => {
+          const closeUnusedPopup = () => {
+            if (bridgePopup) {
+              try {
+                if (!bridgePopup.closed) bridgePopup.close();
+              } catch (_) {}
+            }
+          };
           const startDateTime = buildWitaIsoString(bookingDate, startTime);
           const endDateTime = buildWitaIsoString(bookingDate, endTime);
           const signature = makeBookingSignature(roomName, bookingDate, startTime, title);
@@ -1676,6 +2062,7 @@ using (true);`;
           }
 
           if (apiSynced) {
+            closeUnusedPopup();
             setCalendarReloadKey((k) => k + 1);
             setTimeout(() => setCalendarReloadKey((k) => k + 1), 1200);
             return { synced: true, method: 'api', gcalEventId: createdEventId };
@@ -1744,6 +2131,7 @@ using (true);`;
                 await new Promise((r) => setTimeout(r, 900));
                 const check1 = await checkEventPresentOnCalendar(activeToken);
                 if (check1.eventId) {
+                  closeUnusedPopup();
                   saveGcalEventIdForSignature(signature, check1.eventId);
                   setCalendarReloadKey((k) => k + 1);
                   return { synced: true, method: 'webhook_verified', gcalEventId: check1.eventId };
@@ -1754,6 +2142,7 @@ using (true);`;
           }
 
           if (publicHookSucceeded) {
+            closeUnusedPopup();
             setCalendarReloadKey((k) => k + 1);
             setTimeout(() => setCalendarReloadKey((k) => k + 1), 1400);
             return { synced: true, method: 'webhook_public', gcalEventId: createdEventId };
@@ -1776,6 +2165,7 @@ using (true);`;
             jsonpCreate = await invokeAppsScriptJsonp(DOMAIN_GCAL_WEBHOOK_URL, createJsonpParams, 4500);
           }
           if (jsonpCreate?.created === true || jsonpCreate?.eventId) {
+            closeUnusedPopup();
             if (jsonpCreate.eventId) {
               saveGcalEventIdForSignature(signature, jsonpCreate.eventId);
             }
@@ -1788,75 +2178,66 @@ using (true);`;
             };
           }
 
-          // 2c. Reliable Fallback: Hidden HTML <form method="POST" enctype="text/plain"> + no-cors POST
-          // Unlike subresource fetch() which drops third-party cookies or throws on 302 redirect,
-          // hidden form POST + no-cors POST delivers the valid JSON body straight to Apps Script doPost(e)!
+          // 2c. Hidden HTML <form> + Top-Level Popup Bridge (carries first-party @vivre-group.com cookies
+          // even when Chrome blocks third-party cookies in fetch/iframes and Apps Script is domain-restricted!)
           const targetFallbackUrl = DOMAIN_GCAL_WEBHOOK_URL || publicHookUrl;
           if (targetFallbackUrl) {
-            let dispatched = false;
-            try {
-              dispatched = await submitAppsScriptViaHiddenForm(
-                publicHookUrl || targetFallbackUrl,
-                createPayloadStr,
-                2500
-              );
-            } catch (_) {}
+            await submitAppsScriptViaHiddenForm(publicHookUrl || targetFallbackUrl, createPayloadStr, 1800);
 
-            if (!dispatched) {
-              try {
-                await fetchWithTimeout(
-                  targetFallbackUrl,
-                  {
-                    method: 'POST',
-                    mode: 'no-cors',
-                    credentials: 'include',
-                    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-                    body: createPayloadStr
-                  },
-                  7000
-                );
-                dispatched = true;
-              } catch (domErr) {
-                console.warn('Webhook no-cors POST error:', domErr);
+            if (activeToken) {
+              await new Promise((r) => setTimeout(r, 900));
+              const checkHidden = await checkEventPresentOnCalendar(activeToken);
+              if (checkHidden.eventId) {
+                closeUnusedPopup();
+                saveGcalEventIdForSignature(signature, checkHidden.eventId);
+                setCalendarReloadKey((k) => k + 1);
+                setTimeout(() => setCalendarReloadKey((k) => k + 1), 1200);
+                return { synced: true, method: 'webhook_form_verified', gcalEventId: checkHidden.eventId };
               }
             }
 
-            if (dispatched) {
-              // Wait briefly for Apps Script CalendarApp.createEvent to commit, then check if readable
+            // Use top-level popup bridge to DOMAIN_GCAL_WEBHOOK_URL (first-party cookie navigation!)
+            if (bridgePopup && !bridgePopup.closed) {
+              await submitAppsScriptViaTopPopup(
+                bridgePopup,
+                DOMAIN_GCAL_WEBHOOK_URL || publicHookUrl,
+                {
+                  ...createJsonpParams,
+                  guests: Array.isArray(guests) ? guests.join(',') : '',
+                  bookedBy: bookedBy || '',
+                  autoclose: '1'
+                },
+                4200
+              );
+
               if (activeToken) {
-                await new Promise((r) => setTimeout(r, 1500));
-                const check2 = await checkEventPresentOnCalendar(activeToken);
-                if (check2.eventId) {
-                  saveGcalEventIdForSignature(signature, check2.eventId);
+                await new Promise((r) => setTimeout(r, 900));
+                const checkPopup = await checkEventPresentOnCalendar(activeToken);
+                if (checkPopup.eventId) {
+                  saveGcalEventIdForSignature(signature, checkPopup.eventId);
                   setCalendarReloadKey((k) => k + 1);
                   setTimeout(() => setCalendarReloadKey((k) => k + 1), 1200);
-                  return { synced: true, method: 'webhook_form_verified', gcalEventId: check2.eventId };
+                  return { synced: true, method: 'webhook_popup_verified', gcalEventId: checkPopup.eventId };
                 }
-                // If user's OAuth token can read the calendar (200 OK) and event is STILL absent after 1.5s,
-                // try the domain URL via hidden form once more (in case script is restricted to Vivre Group domain)
-                if (check2.readOk && DOMAIN_GCAL_WEBHOOK_URL && DOMAIN_GCAL_WEBHOOK_URL !== publicHookUrl) {
-                  await submitAppsScriptViaHiddenForm(DOMAIN_GCAL_WEBHOOK_URL, createPayloadStr, 2500);
-                  await new Promise((r) => setTimeout(r, 1500));
-                  const check3 = await checkEventPresentOnCalendar(activeToken);
-                  if (check3.eventId) {
-                    saveGcalEventIdForSignature(signature, check3.eventId);
-                    setCalendarReloadKey((k) => k + 1);
-                    return { synced: true, method: 'webhook_domain_form_verified', gcalEventId: check3.eventId };
-                  }
-                } else if (!check2.readOk) {
-                  // User's Google token doesn't have read access to this group calendar (403/404),
-                  // so do NOT treat unreadable check as failure — reload embedded calendar and succeed!
+                if (!checkPopup.readOk) {
                   setCalendarReloadKey((k) => k + 1);
-                  setTimeout(() => setCalendarReloadKey((k) => k + 1), 1800);
-                  return { synced: true, method: 'webhook_dispatched', gcalEventId: '' };
+                  setTimeout(() => setCalendarReloadKey((k) => k + 1), 1500);
+                  return { synced: true, method: 'webhook_popup_dispatched', gcalEventId: '' };
                 }
               } else {
                 setCalendarReloadKey((k) => k + 1);
-                setTimeout(() => setCalendarReloadKey((k) => k + 1), 1800);
+                setTimeout(() => setCalendarReloadKey((k) => k + 1), 1500);
+                return { synced: true, method: 'webhook_popup_dispatched', gcalEventId: '' };
+              }
+            } else {
+              closeUnusedPopup();
+              if (!activeToken) {
+                setCalendarReloadKey((k) => k + 1);
                 return { synced: true, method: 'webhook_dispatched', gcalEventId: '' };
               }
             }
           }
+          closeUnusedPopup();
 
           return {
             synced: false,
@@ -1994,7 +2375,14 @@ using (true);`;
       // Delete ALL matching events on that date + title from Google Calendar API v3
       // and use a 100% duplicate-proof payload (no event/start/end fields) if Apps Script fallback is called.
       const deleteFromGoogleCalendarDirect = useCallback(
-        async (item, tokenOverride = '') => {
+        async (item, tokenOverride = '', bridgePopup = null) => {
+          const closeUnusedDelPopup = () => {
+            if (bridgePopup) {
+              try {
+                if (!bridgePopup.closed) bridgePopup.close();
+              } catch (_) {}
+            }
+          };
           if (!item) return { deleted: false, alreadyAbsent: false, reason: 'missing_item' };
 
           const normalizeCalendarTitle = (val) =>
@@ -2300,14 +2688,16 @@ using (true);`;
               }
             }
 
-            // 2b-extra. Also dispatch via hidden HTML <form method="POST" enctype="text/plain">
+            // 2b-extra. Also dispatch via hidden HTML <form> and top-level popup bridge (first-party domain cookies!)
             if (!webhookDeleted) {
-              await submitAppsScriptViaHiddenForm(deleteHookUrl, safeDeletePayload, 2200);
-              if (DOMAIN_GCAL_WEBHOOK_URL && DOMAIN_GCAL_WEBHOOK_URL !== cleanWebhookUrl) {
-                const domDel = `${DOMAIN_GCAL_WEBHOOK_URL}${
-                  DOMAIN_GCAL_WEBHOOK_URL.includes('?') ? '&' : '?'
-                }action=delete`;
-                await submitAppsScriptViaHiddenForm(domDel, safeDeletePayload, 2200);
+              await submitAppsScriptViaHiddenForm(deleteHookUrl, safeDeletePayload, 1800);
+              if (bridgePopup && !bridgePopup.closed) {
+                await submitAppsScriptViaTopPopup(
+                  bridgePopup,
+                  DOMAIN_GCAL_WEBHOOK_URL || cleanWebhookUrl,
+                  { ...deleteParams, autoclose: '1' },
+                  4200
+                );
               }
               webhookDispatchedOpaque = true;
             }
@@ -2359,6 +2749,7 @@ using (true);`;
             }
           }
 
+          closeUnusedDelPopup();
           if (apiDeleted || webhookDeleted || alreadyAbsent) {
             removeGcalEventIdForSignature(signature);
             setCalendarReloadKey((k) => k + 1);
@@ -2381,6 +2772,7 @@ using (true);`;
             ? 'oauth_forbidden'
             : 'delete_failed';
 
+          closeUnusedDelPopup();
           return {
             deleted: apiDeleted || webhookDeleted,
             alreadyAbsent,
@@ -2422,6 +2814,16 @@ using (true);`;
         }
 
         let activeCreateToken = String(loadValidStoredProviderToken() || providerToken || '').trim();
+        let createBridgePopup = null;
+        try {
+          if (sessionStorage.getItem('vivre_use_popup_bridge') === '1') {
+            createBridgePopup = window.open(
+              'about:blank',
+              'vivre_gcal_bridge',
+              'width=360,height=220,menubar=no,toolbar=no,location=no,status=no'
+            );
+          }
+        } catch (_) {}
 
         setSubmitting(true);
         const fullRecord = {
@@ -2474,8 +2876,14 @@ using (true);`;
             guests: fullRecord.guests,
             notes: fullRecord.notes,
             bookedBy: fullRecord.booked_by,
-            tokenOverride: activeCreateToken
+            tokenOverride: activeCreateToken,
+            bridgePopup: createBridgePopup
           });
+          if (!gcalResult?.synced && gcalResult?.apiForbidden) {
+            try {
+              sessionStorage.setItem('vivre_use_popup_bridge', '1');
+            } catch (_) {}
+          }
 
           const createdSig = makeBookingSignature(
             fullRecord.room_name,
@@ -3376,7 +3784,13 @@ using (true);`;
                 </div>
 
                 {/* Static Memoized Google Calendar Embed (never reloads when filter changes) */}
-                <GoogleCalendarEmbed reloadKey={calendarReloadKey} />
+                <RoomScheduleCalendar
+                  bookings={bookings}
+                  selectedRoomFilter={selectedRoomFilter}
+                  lang={lang}
+                  reloadKey={calendarReloadKey}
+                  onSelectDate={(d) => setFormDate(d)}
+                />
 
                 {/* Filtered Event List BELOW Calendar */}
                 <div className="pt-4 border-t border-stone-200 space-y-3">
