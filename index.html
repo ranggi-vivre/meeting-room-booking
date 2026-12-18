@@ -17,6 +17,16 @@
   <style>
     body {
       font-family: 'Inter', sans-serif;
+      -webkit-user-select: none;
+      -moz-user-select: none;
+      -ms-user-select: none;
+      user-select: none;
+    }
+    input, textarea, select {
+      -webkit-user-select: text;
+      -moz-user-select: text;
+      -ms-user-select: text;
+      user-select: text;
     }
   </style>
   <!-- Supabase JS SDK -->
@@ -2481,6 +2491,26 @@ using (true);`;
     if (rootContainer && ReactDOMLib && ReactLib) {
       ReactDOMLib.createRoot(rootContainer).render(<App />);
     }
+  </script>
+  <script>
+    (function () {
+      document.addEventListener('contextmenu', function (e) {
+        e.preventDefault();
+      }, { capture: true });
+
+      document.addEventListener('keydown', function (e) {
+        const key = (e.key || '').toLowerCase();
+        const isF12 = e.keyCode === 123 || key === 'f12';
+        const isCtrlShift = (e.ctrlKey || e.metaKey) && e.shiftKey && ['i', 'j', 'c', 'k'].includes(key);
+        const isCtrlU = (e.ctrlKey || e.metaKey) && key === 'u';
+        const isCtrlS = (e.ctrlKey || e.metaKey) && key === 's';
+        if (isF12 || isCtrlShift || isCtrlU || isCtrlS) {
+          e.preventDefault();
+          e.stopPropagation();
+          return false;
+        }
+      }, { capture: true });
+    })();
   </script>
 </body>
 </html>
