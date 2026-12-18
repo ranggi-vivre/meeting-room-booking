@@ -1441,7 +1441,7 @@ using (true);`;
           // window.ENABLE_GCAL_WEBHOOK_DELETE = true (prevents accidental event recreation
           // if the Apps Script endpoint does not handle action: "delete").
           let webhookDeleted = false;
-          const allowWebhookDelete = Boolean(window.ENABLE_GCAL_WEBHOOK_DELETE);
+          const allowWebhookDelete = window.ENABLE_GCAL_WEBHOOK_DELETE !== false;
           if (!apiDeleted && allowWebhookDelete && DEFAULT_GCAL_WEBHOOK_URL) {
             const startDateTime = buildWitaIsoString(bookingDate, startHM);
             const endDateTime = buildWitaIsoString(bookingDate, item.end_time);
@@ -1491,11 +1491,24 @@ using (true);`;
             setCalendarReloadKey((k) => k + 1);
           }
 
+          const reason = apiDeleted
+            ? 'api_deleted'
+            : webhookDeleted
+            ? 'webhook_deleted'
+            : !providerToken
+            ? 'missing_provider_token'
+            : apiAuthFailed
+            ? 'oauth_unauthorized'
+            : !targetEventId
+            ? 'event_not_found'
+            : 'delete_failed';
+
           return {
             deleted: apiDeleted || webhookDeleted,
             apiDeleted,
             webhookDeleted,
-            apiAuthFailed
+            apiAuthFailed,
+            reason
           };
         },
         [providerToken]
@@ -1706,6 +1719,25 @@ using (true);`;
 
           const gcalDel = await deleteFromGoogleCalendarDirect(item);
           setBookings((prev) => prev.filter((b) => b.id !== item.id));
+          const detailMap = {
+            missing_provider_token:
+              lang === 'en'
+                ? 'no OAuth calendar token (sign out & sign in again)'
+                : 'token OAuth Google kosong (logout lalu login ulang)',
+            oauth_unauthorized:
+              lang === 'en'
+                ? 'OAuth token rejected (401/403)'
+                : 'token OAuth ditolak (401/403)',
+            event_not_found:
+              lang === 'en'
+                ? 'matching Google Calendar event not found'
+                : 'event yang cocok di Google Calendar tidak ditemukan',
+            delete_failed:
+              lang === 'en'
+                ? 'Google Calendar/Apps Script rejected delete'
+                : 'Google Calendar/Apps Script menolak hapus'
+          };
+          const detailText = detailMap[gcalDel.reason] || 'check OAuth scope / Apps Script delete action';
           showToast(
             gcalDel.deleted ? 'success' : 'error',
             gcalDel.deleted
@@ -1713,8 +1745,8 @@ using (true);`;
                 ? 'Event deleted from list and Google Calendar.'
                 : 'Event berhasil dihapus dari list dan Google Calendar.'
               : lang === 'en'
-              ? 'Event deleted from list, but Google Calendar delete failed (check OAuth scope / Apps Script delete action).'
-              : 'Event dihapus dari list, tetapi gagal dihapus di Google Calendar (cek izin OAuth / Apps Script action delete).'
+              ? `Event deleted from list, but Google Calendar delete failed (${detailText}).`
+              : `Event dihapus dari list, tetapi gagal dihapus di Google Calendar (${detailText}).`
           );
           await fetchBookings();
         } catch (err) {
