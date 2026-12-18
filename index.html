@@ -2494,22 +2494,98 @@ using (true);`;
   </script>
   <script>
     (function () {
-      document.addEventListener('contextmenu', function (e) {
-        e.preventDefault();
-      }, { capture: true });
+      function blockEvent(e) {
+        if (!e) return false;
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        if (typeof e.stopPropagation === 'function') e.stopPropagation();
+        if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+        e.returnValue = false;
+        return false;
+      }
 
-      document.addEventListener('keydown', function (e) {
-        const key = (e.key || '').toLowerCase();
-        const isF12 = e.keyCode === 123 || key === 'f12';
-        const isCtrlShift = (e.ctrlKey || e.metaKey) && e.shiftKey && ['i', 'j', 'c', 'k'].includes(key);
-        const isCtrlU = (e.ctrlKey || e.metaKey) && key === 'u';
-        const isCtrlS = (e.ctrlKey || e.metaKey) && key === 's';
-        if (isF12 || isCtrlShift || isCtrlU || isCtrlS) {
-          e.preventDefault();
-          e.stopPropagation();
-          return false;
+      document.addEventListener('contextmenu', blockEvent, true);
+      window.addEventListener('contextmenu', blockEvent, true);
+      document.oncontextmenu = blockEvent;
+      window.oncontextmenu = blockEvent;
+
+      // Block right mouse button down/up as extra layer
+      function blockRightMouse(e) {
+        if (e && (e.button === 2 || e.which === 3)) {
+          return blockEvent(e);
         }
-      }, { capture: true });
+      }
+      document.addEventListener('mousedown', blockRightMouse, true);
+      document.addEventListener('mouseup', blockRightMouse, true);
+
+      // Block drag/copy/cut
+      document.addEventListener('dragstart', blockEvent, true);
+      document.addEventListener('selectstart', function (e) {
+        const tag = (e.target && e.target.tagName || '').toLowerCase();
+        if (['input', 'textarea', 'select'].includes(tag)) return true;
+        return blockEvent(e);
+      }, true);
+
+      function blockShortcuts(e) {
+        const key = (e.key || '').toLowerCase();
+        const code = (e.code || '').toLowerCase();
+        const isF12 = e.keyCode === 123 || key === 'f12' || code === 'f12';
+        const mod = e.ctrlKey || e.metaKey;
+        const isCtrlShift = mod && e.shiftKey && ['i', 'j', 'c', 'k'].includes(key);
+        const isCtrlU = mod && key === 'u';
+        const isCtrlS = mod && key === 's';
+        const isMacInspect = e.metaKey && e.altKey && ['i', 'j', 'c', 'u'].includes(key);
+        if (isF12 || isCtrlShift || isCtrlU || isCtrlS || isMacInspect) {
+          return blockEvent(e);
+        }
+      }
+      document.addEventListener('keydown', blockShortcuts, true);
+      window.addEventListener('keydown', blockShortcuts, true);
+
+      // Lightweight DevTools size/timing check (note: docked/separate DevTools behavior varies by browser)
+      var devtoolsOpen = false;
+      function showDevtoolsOverlay(open) {
+        if (open === devtoolsOpen) return;
+        devtoolsOpen = open;
+        var el = document.getElementById('vivre-devtools-shield');
+        if (open && !el) {
+          el = document.createElement('div');
+          el.id = 'vivre-devtools-shield';
+          el.style.cssText = 'position:fixed;inset:0;z-index:99999;background:#1c1917;color:#fafaf9;display:flex;align-items:center;justify-content:center;padding:24px;text-align:center;font-family:Inter,sans-serif;';
+          el.innerHTML = '<div style="max-width:420px"><div style="font-size:16px;font-weight:700;margin-bottom:8px;">Inspect Element Dinonaktifkan</div><div style="font-size:13px;color:#d6d3d1;">Tutup DevTools / Inspector untuk melanjutkan menggunakan Meeting Room Booking.</div></div>';
+          document.body.appendChild(el);
+        } else if (!open && el) {
+          el.remove();
+        }
+      }
+
+      // Also attach contextmenu blocker onto newly mounted iframes/elements via MutationObserver
+      function bindShieldToElement(node) {
+        if (!node || node.nodeType !== 1) return;
+        try {
+          node.oncontextmenu = blockEvent;
+          node.addEventListener('contextmenu', blockEvent, true);
+        } catch (_) {}
+      }
+
+      if (typeof MutationObserver !== 'undefined') {
+        var observer = new MutationObserver(function (mutations) {
+          for (var i = 0; i < mutations.length; i++) {
+            var added = mutations[i].addedNodes;
+            for (var j = 0; j < added.length; j++) {
+              bindShieldToElement(added[j]);
+            }
+          }
+        });
+        observer.observe(document.documentElement, { childList: true, subtree: true });
+      }
+
+      setInterval(function () {
+        var threshold = 160;
+        var widthDiff = (window.outerWidth || 0) - (window.innerWidth || 0);
+        var heightDiff = (window.outerHeight || 0) - (window.innerHeight || 0);
+        var isDockedOpen = widthDiff > threshold || heightDiff > threshold;
+        showDevtoolsOverlay(isDockedOpen);
+      }, 600);
     })();
   </script>
 </body>
