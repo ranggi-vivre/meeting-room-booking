@@ -48,8 +48,11 @@
     const GOOGLE_CALENDAR_EMBED_URL =
       'https://calendar.google.com/calendar/embed?src=c_1db8f9ebb3601354866a752a4a13b9a9adcf4b40b4c92ed5f0a0e49f9ce93251%40group.calendar.google.com&ctz=Asia%2FMakassar';
 
+    // Catatan: URL dengan '/a/macros/vivre-group.com/s/' memicu blokir CORS / 404 pada fetch dari domain luar.
+    // Helper normalizeAppsScriptWebhookUrl otomatis mengubahnya menjadi endpoint publik 'https://script.google.com/macros/s/.../exec'.
+    // Jika Anda membuat New Deployment di Apps Script, ganti URL di bawah ini dengan Web App URL yang baru:
     const DEFAULT_GCAL_WEBHOOK_URL =
-      'https://script.google.com/a/macros/vivre-group.com/s/AKfycbw3ont21nEp5qiChEp_Q6tacHrfxUE-i1cfKG-btnmmWeBpdzXGT7WH3DG0b7PNC9c_/exec';
+      'https://script.google.com/macros/s/AKfycbw5yeUZydQWosccnBpM6IzGqGhGLCGnAEjsFQd6oVILceqEreFkfmIst2wT_C1QlWgu/exec';
 
     const LOCAL_BOOKINGS_STORAGE_KEY = 'vivre_local_room_bookings_v1';
     const LOCAL_GCAL_EVENT_MAP_KEY = 'vivre_gcal_event_map_v1';
@@ -218,6 +221,103 @@ using (true);`;
         msg.includes('err_name_not_resolved') ||
         msg.includes('load failed')
       );
+    }
+
+    // Normalisasi URL Google Apps Script Workspace (/a/macros/<domain>/s/ -> /macros/s/)
+    // agar cross-origin fetch dari domain eksternal (mis. meeting.vivre-group.com) tidak terkena CORS / 404.
+    function normalizeAppsScriptWebhookUrl(rawUrl) {
+      const clean = String(rawUrl || '').trim();
+      if (!clean) return '';
+      return clean.replace(
+        /^https:\/\/script\.google\.com\/a\/macros\/[^/]+\/s\//i,
+        'https://script.google.com/macros/s/'
+      );
+    }
+
+    async function postToAppsScriptWebhook(rawUrl, payloadObj) {
+      const targetUrl = normalizeAppsScriptWebhookUrl(rawUrl);
+      if (!targetUrl) {
+        return { ok: false, status: 0, error: 'Webhook URL kosong' };
+      }
+      const bodyStr =
+        typeof payloadObj === 'string' ? payloadObj : JSON.stringify(payloadObj || {});
+
+      try {
+        const res = await fetch(targetUrl, {
+          method: 'POST',
+          redirect: 'follow',
+          credentials: 'omit',
+          headers: {
+            'Content-Type': 'text/plain;charset=utf-8'
+          },
+          body: bodyStr
+        });
+
+        if (res.status === 404) {
+          return {
+            ok: false,
+            status: 404,
+            notFound: true,
+            error:
+              'Deployment ID Apps Script tidak ditemukan (404). Pastikan Web App di-deploy dengan "Who has access: Anyone" dan Deployment ID di DEFAULT_GCAL_WEBHOOK_URL sudah sesuai.'
+          };
+        }
+
+        if (res.status === 401 || res.status === 403) {
+          return {
+            ok: false,
+            status: res.status,
+            unauthorized: true,
+            error:
+              'Apps Script menolak akses (' +
+              res.status +
+              '). Ubah "Who has access" di Manage Deployments menjadi "Anyone" (bukan "Anyone within Vivre Group").'
+          };
+        }
+
+        if (res.type === 'opaque') {
+          return { ok: true, opaque: true, data: null };
+        }
+
+        if (res.ok) {
+          let data = null;
+          try {
+            data = await res.json();
+          } catch (_) {}
+          if (data && data.ok === false) {
+            return {
+              ok: false,
+              status: res.status,
+              data,
+              error: data.error || 'Apps Script returned ok: false'
+            };
+          }
+          return { ok: true, status: res.status, data };
+        }
+
+        return { ok: false, status: res.status, error: 'HTTP ' + res.status };
+      } catch (corsOrNetErr) {
+        // Fallback satu kali dengan mode: 'no-cors' jika browser memblokir pembacaan response redirect,
+        // sehingga request POST tetap terkirim ke Apps Script apabila endpoint aktif.
+        try {
+          await fetch(targetUrl, {
+            method: 'POST',
+            mode: 'no-cors',
+            credentials: 'omit',
+            headers: {
+              'Content-Type': 'text/plain;charset=utf-8'
+            },
+            body: bodyStr
+          });
+          return { ok: true, opaque: true, fallbackNoCors: true, data: null };
+        } catch (finalErr) {
+          return {
+            ok: false,
+            status: 0,
+            error: String(finalErr?.message || corsOrNetErr?.message || 'Network/CORS error')
+          };
+        }
+      }
     }
 
     function getTodayDateString() {
@@ -1290,8 +1390,9 @@ using (true);`;
           }
 
           // Only invoke webhook if direct API did not already insert the event (prevents duplicate calendar entries)
+          let webhookErrorMsg = '';
           if (!apiSynced && DEFAULT_GCAL_WEBHOOK_URL) {
-            const createPayload = JSON.stringify({
+            const hookResult = await postToAppsScriptWebhook(DEFAULT_GCAL_WEBHOOK_URL, {
               action: 'create',
               calendarId: GOOGLE_CALENDAR_ID,
               event: {
@@ -1305,53 +1406,24 @@ using (true);`;
               }
             });
 
-            try {
-              const hookRes = await fetch(DEFAULT_GCAL_WEBHOOK_URL, {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'text/plain;charset=utf-8'
-                },
-                body: createPayload
-              });
-
-              if (hookRes.ok || hookRes.type === 'opaque') {
-                let hookOk = true;
-                try {
-                  const hookJson = await hookRes.json();
-                  if (hookJson && hookJson.ok === false) {
-                    hookOk = false;
-                  } else {
-                    const hookEvId = String(hookJson?.eventId || hookJson?.id || '').replace(
-                      /@google\.com$/i,
-                      ''
-                    );
-                    if (hookEvId) {
-                      createdEventId = hookEvId;
-                      saveGcalEventIdForSignature(signature, hookEvId);
-                    }
-                  }
-                } catch (_) {}
-
-                if (hookOk) {
-                  setCalendarReloadKey((k) => k + 1);
-                  setTimeout(() => setCalendarReloadKey((k) => k + 1), 1200);
-                  return { synced: true, method: 'webhook', gcalEventId: createdEventId };
-                }
+            if (hookResult.ok) {
+              const hookEvId = String(
+                hookResult.data?.eventId || hookResult.data?.id || ''
+              ).replace(/@google\.com$/i, '');
+              if (hookEvId) {
+                createdEventId = hookEvId;
+                saveGcalEventIdForSignature(signature, hookEvId);
               }
-            } catch (hookErr) {
-              try {
-                await fetch(DEFAULT_GCAL_WEBHOOK_URL, {
-                  method: 'POST',
-                  mode: 'no-cors',
-                  headers: {
-                    'Content-Type': 'text/plain;charset=utf-8'
-                  },
-                  body: createPayload
-                });
-                setCalendarReloadKey((k) => k + 1);
-                setTimeout(() => setCalendarReloadKey((k) => k + 1), 1200);
-                return { synced: true, method: 'webhook-nocors', gcalEventId: '' };
-              } catch (_) {}
+              setCalendarReloadKey((k) => k + 1);
+              setTimeout(() => setCalendarReloadKey((k) => k + 1), 1200);
+              return {
+                synced: true,
+                method: hookResult.fallbackNoCors ? 'webhook-nocors' : 'webhook',
+                gcalEventId: createdEventId
+              };
+            } else {
+              webhookErrorMsg = hookResult.error || '';
+              console.warn('Apps Script create webhook error:', webhookErrorMsg);
             }
           }
 
@@ -1360,7 +1432,7 @@ using (true);`;
             return { synced: true, method: 'api', gcalEventId: createdEventId };
           }
 
-          return { synced: false, method: 'none', gcalEventId: '' };
+          return { synced: false, method: 'none', gcalEventId: '', error: webhookErrorMsg };
         },
         [providerToken]
       );
@@ -1505,11 +1577,12 @@ using (true);`;
           // 2. Sync deletion via Google Apps Script webhook (matches same bookingDate & deleted title)
           let webhookDeleted = false;
           let oldScriptDetected = false;
+          let webhookNotFound404 = false;
 
           if (!apiDeleted && DEFAULT_GCAL_WEBHOOK_URL) {
             // Note: `event` object is omitted intentionally so an un-updated Apps Script
             // that only runs createEvent(ev.start.dateTime) will NOT create a duplicate event.
-            const deletePayload = JSON.stringify({
+            const hookResult = await postToAppsScriptWebhook(DEFAULT_GCAL_WEBHOOK_URL, {
               action: 'delete',
               calendarId: GOOGLE_CALENDAR_ID,
               bookingDate,
@@ -1521,47 +1594,15 @@ using (true);`;
               eventId: rawStoredId || ''
             });
 
-            try {
-              const hookRes = await fetch(DEFAULT_GCAL_WEBHOOK_URL, {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'text/plain;charset=utf-8'
-                },
-                body: deletePayload
-              });
-
-              if (hookRes.type === 'opaque') {
-                webhookDeleted = true;
-              } else if (hookRes.ok) {
-                try {
-                  const hookJson = await hookRes.json();
-                  if (hookJson?.ok === true && hookJson?.action === 'delete') {
-                    webhookDeleted = true;
-                  } else if (
-                    hookJson?.ok === false &&
-                    String(hookJson?.error || '').includes('dateTime')
-                  ) {
-                    oldScriptDetected = true;
-                  } else if (hookJson?.ok === true) {
-                    webhookDeleted = true;
-                  }
-                } catch (_) {
-                  webhookDeleted = true;
-                }
-              }
-            } catch (_) {
-              // Workspace /a/macros/... cross-origin redirect fallback
-              try {
-                await fetch(DEFAULT_GCAL_WEBHOOK_URL, {
-                  method: 'POST',
-                  mode: 'no-cors',
-                  headers: {
-                    'Content-Type': 'text/plain;charset=utf-8'
-                  },
-                  body: deletePayload
-                });
-                webhookDeleted = true;
-              } catch (_) {}
+            if (hookResult.ok) {
+              webhookDeleted = true;
+            } else if (hookResult.notFound) {
+              webhookNotFound404 = true;
+              console.warn('Apps Script delete webhook 404:', hookResult.error);
+            } else if (String(hookResult.error || '').includes('dateTime')) {
+              oldScriptDetected = true;
+            } else {
+              console.warn('Apps Script delete webhook error:', hookResult.error);
             }
           }
 
@@ -1578,7 +1619,8 @@ using (true);`;
             deleted: apiDeleted || webhookDeleted,
             apiDeleted,
             webhookDeleted,
-            oldScriptDetected
+            oldScriptDetected,
+            webhookNotFound404
           };
         },
         [providerToken]
