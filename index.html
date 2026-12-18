@@ -1437,9 +1437,12 @@ using (true);`;
             } catch (_) {}
           }
 
-          // 2. Fallback to Apps Script webhook with action: "delete" if API did not delete it
+          // 2. Optional Apps Script webhook delete only when explicitly enabled via
+          // window.ENABLE_GCAL_WEBHOOK_DELETE = true (prevents accidental event recreation
+          // if the Apps Script endpoint does not handle action: "delete").
           let webhookDeleted = false;
-          if (!apiDeleted && DEFAULT_GCAL_WEBHOOK_URL) {
+          const allowWebhookDelete = Boolean(window.ENABLE_GCAL_WEBHOOK_DELETE);
+          if (!apiDeleted && allowWebhookDelete && DEFAULT_GCAL_WEBHOOK_URL) {
             const startDateTime = buildWitaIsoString(bookingDate, startHM);
             const endDateTime = buildWitaIsoString(bookingDate, item.end_time);
             const deletePayload = JSON.stringify({
@@ -1473,9 +1476,9 @@ using (true);`;
                 const text = await hookRes.text();
                 try {
                   const json = JSON.parse(text);
-                  webhookDeleted = json?.deleted !== false && json?.ok !== false;
+                  webhookDeleted = json?.deleted === true || json?.ok === true;
                 } catch (_) {
-                  webhookDeleted = true;
+                  webhookDeleted = false;
                 }
               }
             } catch (hookErr) {
