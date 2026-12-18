@@ -60,6 +60,8 @@
 
     const DEFAULT_GCAL_WEBHOOK_URL =
       'https://script.google.com/macros/s/AKfycbw3ont21nEp5qiChEp_Q6tacHrfxUE-i1cfKG-btnmmWeBpdzXGT7WH3DG0b7PNC9c_/exec';
+    const DOMAIN_GCAL_WEBHOOK_URL =
+      'https://script.google.com/a/macros/vivre-group.com/s/AKfycbw3ont21nEp5qiChEp_Q6tacHrfxUE-i1cfKG-btnmmWeBpdzXGT7WH3DG0b7PNC9c_/exec';
 
     const LOCAL_BOOKINGS_STORAGE_KEY = 'vivre_local_room_bookings_v1';
     const LOCAL_GCAL_EVENT_MAP_KEY = 'vivre_gcal_event_map_v1';
@@ -194,6 +196,7 @@ using (true);`;
     // Remove legacy untimestamped token keys so expired tokens are never reused
     try {
       sessionStorage.removeItem('vivre_gcal_provider_token');
+      sessionStorage.removeItem('vivre_gcal_webhook_401');
       localStorage.removeItem('vivre_gcal_oauth_token_v2');
     } catch (_) {}
 
@@ -275,14 +278,14 @@ using (true);`;
         .replace(/\/a\/macros\/[^/]+\/s\//i, '/macros/s/');
     }
 
-    function invokeAppsScriptJsonpDelete(baseUrl, paramsObj, timeoutMs = 9000) {
+    function invokeAppsScriptJsonp(baseUrl, paramsObj, timeoutMs = 8000) {
       return new Promise((resolve) => {
         if (!baseUrl || typeof document === 'undefined') {
-          resolve({ ok: false, deleted: false });
+          resolve({ ok: false });
           return;
         }
-        const cbName = '__vivreGcalDelCb_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
-        const url = new URL(normalizeGcalWebhookUrl(baseUrl));
+        const cbName = '__vivreGcalCb_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
+        const url = new URL(baseUrl);
         Object.entries({ ...paramsObj, callback: cbName }).forEach(([k, v]) => {
           if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
         });
@@ -302,7 +305,7 @@ using (true);`;
           if (done) return;
           done = true;
           cleanup();
-          resolve({ ok: false, deleted: false, timeout: true });
+          resolve({ ok: false, timeout: true });
         }, timeoutMs);
 
         window[cbName] = (res) => {
@@ -310,7 +313,7 @@ using (true);`;
           done = true;
           clearTimeout(timer);
           cleanup();
-          resolve(res && typeof res === 'object' ? res : { ok: true, deleted: Boolean(res) });
+          resolve(res && typeof res === 'object' ? res : { ok: true });
         };
 
         script.onerror = () => {
@@ -318,7 +321,7 @@ using (true);`;
           done = true;
           clearTimeout(timer);
           cleanup();
-          resolve({ ok: false, deleted: false, error: 'jsonp_failed' });
+          resolve({ ok: false, error: 'jsonp_failed' });
         };
 
         script.src = url.toString();
@@ -1494,7 +1497,7 @@ using (true);`;
 
       // Insert event automatically to Google Calendar API v3 or Apps Script webhook
       const syncToGoogleCalendarDirect = useCallback(
-        async ({ roomName, title, bookingDate, startTime, endTime, guests, notes, bookedBy }) => {
+        async ({ roomName, title, bookingDate, startTime, endTime, guests, notes, bookedBy, tokenOverride = '' }) => {
           const startDateTime = buildWitaIsoString(bookingDate, startTime);
           const endDateTime = buildWitaIsoString(bookingDate, endTime);
           const signature = makeBookingSignature(roomName, bookingDate, startTime, title);
@@ -1505,30 +1508,83 @@ using (true);`;
             descParts.push(`Guests: ${guests.join(', ')}`);
           }
           if (notes) descParts.push(`Notes: ${notes}`);
+          const descriptionText = descParts.join('\n');
+          const summaryText = `[${roomName}] ${title}`;
+
+          let activeToken = String(
+            tokenOverride || providerToken || loadValidStoredProviderToken() || ''
+          ).trim();
 
           let apiSynced = false;
+          let apiAuthExpired = false;
+          let apiForbidden = false;
           let createdEventId = '';
-          if (providerToken) {
+
+          // Helper to check if the event already exists on Google Calendar (prevents duplicates & confirms opaque webhook insert)
+          const checkEventPresentOnCalendar = async (tok) => {
+            if (!tok || !bookingDate) return '';
             try {
-              const apiRes = await fetch(
+              const baseDayMs = new Date(`${bookingDate}T00:00:00+08:00`).getTime();
+              const tMin = Number.isNaN(baseDayMs)
+                ? `${bookingDate}T00:00:00+08:00`
+                : new Date(baseDayMs - 12 * 3600 * 1000).toISOString();
+              const tMax = Number.isNaN(baseDayMs)
+                ? `${bookingDate}T23:59:59+08:00`
+                : new Date(baseDayMs + 36 * 3600 * 1000).toISOString();
+              const vRes = await fetchWithTimeout(
+                `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(
+                  GOOGLE_CALENDAR_ID
+                )}/events?singleEvents=true&maxResults=250&timeMin=${encodeURIComponent(
+                  tMin
+                )}&timeMax=${encodeURIComponent(tMax)}`,
+                {
+                  method: 'GET',
+                  headers: { Authorization: `Bearer ${tok}` }
+                },
+                7000
+              );
+              if (!vRes.ok) return '';
+              const vData = await vRes.json();
+              const targetNorm = String(title || '').trim().toLowerCase();
+              const found = (vData?.items || []).find((ev) => {
+                if (!ev || ev.status === 'cancelled') return false;
+                const parsed = detectRoomFromCalendarEvent(ev);
+                if (!parsed) return false;
+                return (
+                  parsed.booking_date === bookingDate &&
+                  String(parsed.title || '').trim().toLowerCase() === targetNorm &&
+                  parsed.start_time.slice(0, 5) === String(startTime || '').slice(0, 5)
+                );
+              });
+              return found?.id || '';
+            } catch (_) {
+              return '';
+            }
+          };
+
+          // 1. Direct Google Calendar REST API v3
+          if (activeToken) {
+            try {
+              const apiRes = await fetchWithTimeout(
                 `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(
                   GOOGLE_CALENDAR_ID
                 )}/events`,
                 {
                   method: 'POST',
                   headers: {
-                    Authorization: `Bearer ${providerToken}`,
+                    Authorization: `Bearer ${activeToken}`,
                     'Content-Type': 'application/json'
                   },
                   body: JSON.stringify({
-                    summary: `[${roomName}] ${title}`,
+                    summary: summaryText,
                     location: roomName,
-                    description: descParts.join('\n'),
+                    description: descriptionText,
                     start: { dateTime: startDateTime, timeZone: 'Asia/Makassar' },
                     end: { dateTime: endDateTime, timeZone: 'Asia/Makassar' },
                     attendees: Array.isArray(guests) ? guests.map((email) => ({ email })) : []
                   })
-                }
+                },
+                9000
               );
               if (apiRes.ok) {
                 apiSynced = true;
@@ -1539,79 +1595,173 @@ using (true);`;
                     saveGcalEventIdForSignature(signature, createdEventId);
                   }
                 } catch (_) {}
-              } else if (apiRes.status === 401 || apiRes.status === 403) {
+              } else if (apiRes.status === 401) {
+                // Only clear token on 401 (expired/invalid). Do NOT clear on 403 so read-access stays intact!
+                apiAuthExpired = true;
                 setProviderToken('');
-                try {
-                  clearStoredProviderToken();
-                } catch (_) {}
+                clearStoredProviderToken();
+                activeToken = '';
+              } else if (apiRes.status === 403) {
+                apiForbidden = true;
               }
             } catch (apiErr) {
               console.warn('Direct Google Calendar API insert error:', apiErr);
             }
           }
 
-          let webhookUnauthorized = false;
-          try {
-            webhookUnauthorized = sessionStorage.getItem('vivre_gcal_webhook_401') === '1';
-          } catch (_) {}
-
-          // Only invoke webhook if direct API did not already insert the event (prevents duplicate calendar entries)
-          if (!apiSynced && DEFAULT_GCAL_WEBHOOK_URL && !webhookUnauthorized) {
-            let hookRejected401 = false;
-            try {
-              const hookRes = await fetch(DEFAULT_GCAL_WEBHOOK_URL, {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'text/plain;charset=utf-8'
-                },
-                body: JSON.stringify({
-                  action: 'create',
-                  calendarId: GOOGLE_CALENDAR_ID,
-                  event: {
-                    summary: `[${roomName}] ${title}`,
-                    location: roomName,
-                    description: descParts.join('\n'),
-                    start: { dateTime: startDateTime, timeZone: 'Asia/Makassar' },
-                    end: { dateTime: endDateTime, timeZone: 'Asia/Makassar' },
-                    guests: guests || [],
-                    bookedBy: bookedBy || ''
-                  }
-                })
-              });
-
-              if (hookRes.status === 401 || hookRes.status === 403) {
-                hookRejected401 = true;
-                try {
-                  sessionStorage.setItem('vivre_gcal_webhook_401', '1');
-                } catch (_) {}
-              } else if (hookRes.ok || hookRes.type === 'opaque') {
-                try {
-                  const hookJson = await hookRes.json();
-                  const hookEvId = hookJson?.eventId || hookJson?.id || '';
-                  if (hookEvId) {
-                    createdEventId = hookEvId;
-                    saveGcalEventIdForSignature(signature, hookEvId);
-                  }
-                } catch (_) {}
-                setCalendarReloadKey((k) => k + 1);
-                return { synced: true, method: 'webhook', gcalEventId: createdEventId };
-              }
-            } catch (hookErr) {
-              // Note: Google Apps Script executes doPost(e) BEFORE sending its 302 redirect.
-              // Do NOT send a second no-cors POST here (that would create duplicate events!),
-              // just refresh the calendar embed.
-              console.warn('Webhook redirect CORS notice (doPost already sent):', hookErr);
-              setCalendarReloadKey((k) => k + 1);
-              return { synced: true, method: 'webhook_opaque', gcalEventId: '' };
-            }
-          }
-
           if (apiSynced) {
             setCalendarReloadKey((k) => k + 1);
+            setTimeout(() => setCalendarReloadKey((k) => k + 1), 1200);
             return { synced: true, method: 'api', gcalEventId: createdEventId };
           }
 
-          return { synced: false, method: 'none', gcalEventId: '' };
+          // 2. Apps Script Webhook fallback (supports both public "Anyone" URL and domain-restricted "@vivre-group.com" URL)
+          const createPayloadStr = JSON.stringify({
+            action: 'create',
+            calendarId: GOOGLE_CALENDAR_ID,
+            event: {
+              summary: summaryText,
+              location: roomName,
+              description: descriptionText,
+              start: { dateTime: startDateTime, timeZone: 'Asia/Makassar' },
+              end: { dateTime: endDateTime, timeZone: 'Asia/Makassar' },
+              guests: guests || [],
+              bookedBy: bookedBy || ''
+            }
+          });
+
+          const publicHookUrl = normalizeGcalWebhookUrl(DEFAULT_GCAL_WEBHOOK_URL);
+          let publicHookSucceeded = false;
+          let publicHookRejectedAuth = false;
+
+          // 2a. Try standard CORS POST to public /macros/s/.../exec
+          if (publicHookUrl) {
+            try {
+              const hookRes = await fetchWithTimeout(
+                publicHookUrl,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                  body: createPayloadStr
+                },
+                9000
+              );
+
+              if (hookRes.status === 401 || hookRes.status === 403) {
+                publicHookRejectedAuth = true;
+              } else if (hookRes.ok) {
+                const rawText = await hookRes.text();
+                // Make sure response is not an HTML Google sign-in page
+                const looksLikeHtmlLogin =
+                  rawText.includes('accounts.google.com') || rawText.includes('ServiceLogin');
+                if (!looksLikeHtmlLogin) {
+                  try {
+                    const hookJson = JSON.parse(rawText);
+                    if (hookJson?.ok !== false) {
+                      publicHookSucceeded = true;
+                      const hookEvId = hookJson?.eventId || hookJson?.id || '';
+                      if (hookEvId) {
+                        createdEventId = hookEvId;
+                        saveGcalEventIdForSignature(signature, hookEvId);
+                      }
+                    }
+                  } catch (_) {
+                    publicHookSucceeded = true;
+                  }
+                } else {
+                  publicHookRejectedAuth = true;
+                }
+              }
+            } catch (hookErr) {
+              console.warn('Public webhook POST threw, checking if event was created:', hookErr);
+              if (activeToken) {
+                await new Promise((r) => setTimeout(r, 600));
+                const verifiedId = await checkEventPresentOnCalendar(activeToken);
+                if (verifiedId) {
+                  saveGcalEventIdForSignature(signature, verifiedId);
+                  setCalendarReloadKey((k) => k + 1);
+                  return { synced: true, method: 'webhook_verified', gcalEventId: verifiedId };
+                }
+              }
+              publicHookRejectedAuth = true;
+            }
+          }
+
+          if (publicHookSucceeded) {
+            setCalendarReloadKey((k) => k + 1);
+            setTimeout(() => setCalendarReloadKey((k) => k + 1), 1200);
+            return { synced: true, method: 'webhook_public', gcalEventId: createdEventId };
+          }
+
+          // 2b. If Apps Script is set to "Anyone within Vivre Group", public /macros/s/ returns 401/HTML login.
+          //     Send via DOMAIN_GCAL_WEBHOOK_URL (/a/macros/vivre-group.com/...) with credentials/no-cors or JSONP!
+          if (DOMAIN_GCAL_WEBHOOK_URL && (publicHookRejectedAuth || !publicHookSucceeded)) {
+            // Try JSONP doGet create first (carries domain session cookies automatically!)
+            const jsonpCreate = await invokeAppsScriptJsonp(
+              DOMAIN_GCAL_WEBHOOK_URL,
+              {
+                action: 'create',
+                calendarId: GOOGLE_CALENDAR_ID,
+                summary: summaryText,
+                location: roomName,
+                description: descriptionText,
+                startDateTime,
+                endDateTime
+              },
+              6000
+            );
+            if (jsonpCreate?.created === true || jsonpCreate?.eventId) {
+              if (jsonpCreate.eventId) {
+                saveGcalEventIdForSignature(signature, jsonpCreate.eventId);
+              }
+              setCalendarReloadKey((k) => k + 1);
+              setTimeout(() => setCalendarReloadKey((k) => k + 1), 1200);
+              return {
+                synced: true,
+                method: 'webhook_domain_jsonp',
+                gcalEventId: jsonpCreate.eventId || ''
+              };
+            }
+
+            // Fallback: send opaque POST with credentials: 'include' to domain URL (exactly as original index.html did)
+            try {
+              await fetchWithTimeout(
+                DOMAIN_GCAL_WEBHOOK_URL,
+                {
+                  method: 'POST',
+                  mode: 'no-cors',
+                  credentials: 'include',
+                  headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                  body: createPayloadStr
+                },
+                8000
+              );
+
+              if (activeToken) {
+                await new Promise((r) => setTimeout(r, 800));
+                const verifiedId = await checkEventPresentOnCalendar(activeToken);
+                if (verifiedId) {
+                  saveGcalEventIdForSignature(signature, verifiedId);
+                  setCalendarReloadKey((k) => k + 1);
+                  return { synced: true, method: 'webhook_domain_verified', gcalEventId: verifiedId };
+                }
+              } else {
+                setCalendarReloadKey((k) => k + 1);
+                setTimeout(() => setCalendarReloadKey((k) => k + 1), 1400);
+                return { synced: true, method: 'webhook_domain_opaque', gcalEventId: '' };
+              }
+            } catch (domErr) {
+              console.warn('Domain webhook no-cors POST error:', domErr);
+            }
+          }
+
+          return {
+            synced: false,
+            method: 'none',
+            gcalEventId: '',
+            apiAuthExpired,
+            apiForbidden
+          };
         },
         [providerToken]
       );
@@ -1982,22 +2132,49 @@ using (true);`;
               );
               if (hookRes.ok) {
                 const text = await hookRes.text();
+                const looksLikeHtmlLogin =
+                  text.includes('accounts.google.com') || text.includes('ServiceLogin');
+                if (!looksLikeHtmlLogin) {
+                  try {
+                    const json = JSON.parse(text);
+                    if (json?.deleted === true || Number(json?.deletedCount || 0) > 0) {
+                      webhookDeleted = true;
+                    }
+                  } catch (_) {}
+                }
+              }
+              if (!webhookDeleted && DOMAIN_GCAL_WEBHOOK_URL) {
                 try {
-                  const json = JSON.parse(text);
-                  if (json?.deleted === true || Number(json?.deletedCount || 0) > 0) {
-                    webhookDeleted = true;
-                  }
+                  const domDelUrl = `${DOMAIN_GCAL_WEBHOOK_URL}${
+                    DOMAIN_GCAL_WEBHOOK_URL.includes('?') ? '&' : '?'
+                  }action=delete`;
+                  await fetchWithTimeout(
+                    domDelUrl,
+                    {
+                      method: 'POST',
+                      mode: 'no-cors',
+                      credentials: 'include',
+                      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                      body: safeDeletePayload
+                    },
+                    7000
+                  );
+                  webhookDispatchedOpaque = true;
                 } catch (_) {}
               }
             } catch (hookErr) {
               console.warn('CORS POST to Apps Script threw (trying no-cors / JSONP):', hookErr);
-              // Send opaque no-cors POST so doPost(e) still executes even if Workspace domain blocks CORS redirect
+              // Send opaque no-cors POST (with credentials for Workspace domain URL) so doPost(e) executes
               try {
+                const fallbackDelUrl = DOMAIN_GCAL_WEBHOOK_URL
+                  ? `${DOMAIN_GCAL_WEBHOOK_URL}${DOMAIN_GCAL_WEBHOOK_URL.includes('?') ? '&' : '?'}action=delete`
+                  : deleteHookUrl;
                 await fetchWithTimeout(
-                  deleteHookUrl,
+                  fallbackDelUrl,
                   {
                     method: 'POST',
                     mode: 'no-cors',
+                    credentials: 'include',
                     headers: {
                       'Content-Type': 'text/plain;charset=utf-8'
                     },
@@ -2011,7 +2188,10 @@ using (true);`;
 
             // 2b. If not yet confirmed deleted, try JSONP GET (works across Workspace domain restrictions when doGet is deployed)
             if (!webhookDeleted) {
-              const jsonpRes = await invokeAppsScriptJsonpDelete(cleanWebhookUrl, deleteParams, 6500);
+              let jsonpRes = await invokeAppsScriptJsonp(cleanWebhookUrl, deleteParams, 5500);
+              if (!jsonpRes?.deleted && DOMAIN_GCAL_WEBHOOK_URL) {
+                jsonpRes = await invokeAppsScriptJsonp(DOMAIN_GCAL_WEBHOOK_URL, deleteParams, 5500);
+              }
               if (jsonpRes?.deleted === true || Number(jsonpRes?.deletedCount || 0) > 0) {
                 webhookDeleted = true;
               }
@@ -2126,6 +2306,19 @@ using (true);`;
           return;
         }
 
+        // Pre-open OAuth refresh popup synchronously on click ONLY if token is missing/expired
+        let activeCreateToken = String(loadValidStoredProviderToken() || providerToken || '').trim();
+        let createPopup = null;
+        if (!activeCreateToken && supabaseClient && window.location.protocol !== 'file:') {
+          try {
+            createPopup = window.open(
+              'about:blank',
+              'vivre_gcal_refresh',
+              'width=480,height=580,menubar=no,toolbar=no,location=yes,status=no'
+            );
+          } catch (_) {}
+        }
+
         setSubmitting(true);
         const fullRecord = {
           id: `local-${Date.now()}`,
@@ -2166,6 +2359,14 @@ using (true);`;
             await fetchBookings();
           }
 
+          if (!activeCreateToken && createPopup) {
+            activeCreateToken = await acquireFreshGoogleProviderToken(createPopup, authUser?.email);
+          } else if (createPopup) {
+            try {
+              if (!createPopup.closed) createPopup.close();
+            } catch (_) {}
+          }
+
           const gcalResult = await syncToGoogleCalendarDirect({
             roomName: fullRecord.room_name,
             title: fullRecord.title,
@@ -2174,8 +2375,27 @@ using (true);`;
             endTime: fullRecord.end_time,
             guests: fullRecord.guests,
             notes: fullRecord.notes,
-            bookedBy: fullRecord.booked_by
+            bookedBy: fullRecord.booked_by,
+            tokenOverride: activeCreateToken
           });
+
+          const createdSig = makeBookingSignature(
+            fullRecord.room_name,
+            fullRecord.booking_date,
+            fullRecord.start_time,
+            fullRecord.title
+          );
+          recentlyDeletedSigsRef.current.delete(createdSig);
+          try {
+            const rawDel = sessionStorage.getItem(RECENT_DELETED_SIGS_KEY);
+            if (rawDel) {
+              const parsedDel = JSON.parse(rawDel);
+              if (parsedDel && parsedDel[createdSig]) {
+                delete parsedDel[createdSig];
+                sessionStorage.setItem(RECENT_DELETED_SIGS_KEY, JSON.stringify(parsedDel));
+              }
+            }
+          } catch (_) {}
 
           setFormTitle('');
           setSelectedGuests([]);
@@ -2199,6 +2419,11 @@ using (true);`;
           }
         } catch (err) {
           console.error('Booking submit error:', err);
+          if (createPopup) {
+            try {
+              if (!createPopup.closed) createPopup.close();
+            } catch (_) {}
+          }
           const updatedLocal = [fullRecord, ...loadLocalBookings()];
           saveLocalBookings(updatedLocal);
           setBookings((prev) => [fullRecord, ...prev]);
