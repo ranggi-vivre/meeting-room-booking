@@ -639,24 +639,130 @@ using (true);`;
       };
     }
 
-    // Memoized Google Calendar iframe so changing room filters NEVER reloads the calendar
+    // Memoized Responsive Google Calendar iframe:
+    // - Automatically scales full 7-column calendar (Sun-Sat) to fit mobile/narrow container widths without cropping or blank space
+    // - Switches smoothly between Month & Agenda view on mobile/desktop
+    // - Changing room filters NEVER reloads the calendar
     const GoogleCalendarEmbed = ReactLib.memo(
-      function GoogleCalendarEmbed({ reloadKey }) {
+      function GoogleCalendarEmbed({ reloadKey, lang }) {
+        const wrapperRef = useRef(null);
+        const [containerWidth, setContainerWidth] = useState(0);
+        const [viewMode, setViewMode] = useState('MONTH');
+
+        useEffect(() => {
+          const el = wrapperRef.current;
+          if (!el) return;
+
+          const measure = () => {
+            const w = el.getBoundingClientRect().width || el.clientWidth || 0;
+            if (w > 0) setContainerWidth(Math.floor(w));
+          };
+
+          measure();
+
+          let observer = null;
+          if (typeof ResizeObserver !== 'undefined') {
+            observer = new ResizeObserver(() => measure());
+            observer.observe(el);
+          }
+          window.addEventListener('resize', measure);
+
+          return () => {
+            if (observer) observer.disconnect();
+            window.removeEventListener('resize', measure);
+          };
+        }, []);
+
+        // Google Calendar's internal Month grid requires ~680px minimum width so all 7 columns (Sun-Sat)
+        // render cleanly instead of collapsing into a cropped 5-column widget with whitespace on mobile.
+        const MIN_MONTH_INTERNAL_WIDTH = 680;
+        const BASE_MONTH_HEIGHT = 560;
+        const BASE_AGENDA_HEIGHT = 460;
+
+        const isNarrowMonth =
+          viewMode === 'MONTH' && containerWidth > 0 && containerWidth < MIN_MONTH_INTERNAL_WIDTH;
+
+        const scale = isNarrowMonth ? containerWidth / MIN_MONTH_INTERNAL_WIDTH : 1;
+        const scaledWrapperHeight = isNarrowMonth
+          ? Math.ceil(BASE_MONTH_HEIGHT * scale)
+          : viewMode === 'AGENDA'
+          ? BASE_AGENDA_HEIGHT
+          : 540;
+
+        const calendarSrc = useMemo(() => {
+          const params =
+            viewMode === 'AGENDA'
+              ? '&mode=AGENDA&showTitle=0&showPrint=0&showTabs=0&showCalendars=0&wkst=1&bgcolor=%23ffffff'
+              : '&mode=MONTH&showTitle=0&showPrint=0&showCalendars=0&wkst=1&bgcolor=%23ffffff';
+          return `${GOOGLE_CALENDAR_EMBED_URL}${params}`;
+        }, [viewMode]);
+
         return (
-          <div className="rounded-xl overflow-hidden border border-stone-200 bg-stone-50">
-            <iframe
-              key={reloadKey}
-              src={GOOGLE_CALENDAR_EMBED_URL}
-              title="Google Calendar - Meeting Room Booking"
-              style={{ border: 0 }}
-              className="w-full h-[540px] block"
-              frameBorder="0"
-              scrolling="no"
-            ></iframe>
+          <div className="space-y-2.5 w-full min-w-0">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-stone-500">
+                {lang === 'en' ? 'Calendar View' : 'Tampilan Kalender'}
+              </span>
+              <div className="inline-flex items-center rounded-lg bg-stone-100 border border-stone-200 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setViewMode('MONTH')}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition ${
+                    viewMode === 'MONTH'
+                      ? 'bg-white text-stone-900 shadow-sm'
+                      : 'text-stone-600 hover:text-stone-900'
+                  }`}
+                >
+                  {lang === 'en' ? 'Month' : 'Bulan'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('AGENDA')}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition ${
+                    viewMode === 'AGENDA'
+                      ? 'bg-white text-stone-900 shadow-sm'
+                      : 'text-stone-600 hover:text-stone-900'
+                  }`}
+                >
+                  {lang === 'en' ? 'Agenda' : 'Agenda'}
+                </button>
+              </div>
+            </div>
+
+            <div
+              ref={wrapperRef}
+              style={{ height: `${scaledWrapperHeight}px` }}
+              className="relative w-full rounded-xl overflow-hidden border border-stone-200 bg-white transition-[height] duration-150"
+            >
+              <iframe
+                key={`${reloadKey}-${viewMode}`}
+                src={calendarSrc}
+                title="Google Calendar - Meeting Room Booking"
+                style={
+                  isNarrowMonth
+                    ? {
+                        border: 0,
+                        width: `${MIN_MONTH_INTERNAL_WIDTH}px`,
+                        height: `${BASE_MONTH_HEIGHT}px`,
+                        transform: `scale(${scale})`,
+                        transformOrigin: 'top left'
+                      }
+                    : {
+                        border: 0,
+                        width: '100%',
+                        height: `${scaledWrapperHeight}px`
+                      }
+                }
+                className="block max-w-none"
+                frameBorder="0"
+                scrolling={viewMode === 'AGENDA' ? 'yes' : 'no'}
+              ></iframe>
+            </div>
           </div>
         );
       },
-      (prevProps, nextProps) => prevProps.reloadKey === nextProps.reloadKey
+      (prevProps, nextProps) =>
+        prevProps.reloadKey === nextProps.reloadKey && prevProps.lang === nextProps.lang
     );
 
     // =========================================================================
@@ -2633,7 +2739,7 @@ using (true);`;
                 </div>
 
                 {/* Static Memoized Google Calendar Embed (never reloads when filter changes) */}
-                <GoogleCalendarEmbed reloadKey={calendarReloadKey} />
+                <GoogleCalendarEmbed reloadKey={calendarReloadKey} lang={lang} />
 
                 {/* Filtered Event List BELOW Calendar */}
                 <div className="pt-4 border-t border-stone-200 space-y-3">
