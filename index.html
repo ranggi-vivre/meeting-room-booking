@@ -59,7 +59,7 @@
       'https://calendar.google.com/calendar/embed?src=c_1db8f9ebb3601354866a752a4a13b9a9adcf4b40b4c92ed5f0a0e49f9ce93251%40group.calendar.google.com&ctz=Asia%2FMakassar';
 
     const DEFAULT_GCAL_WEBHOOK_URL =
-      'https://script.google.com/a/macros/vivre-group.com/s/AKfycbw3ont21nEp5qiChEp_Q6tacHrfxUE-i1cfKG-btnmmWeBpdzXGT7WH3DG0b7PNC9c_/exec';
+      'https://script.google.com/macros/s/AKfycbw3ont21nEp5qiChEp_Q6tacHrfxUE-i1cfKG-btnmmWeBpdzXGT7WH3DG0b7PNC9c_/exec';
 
     const LOCAL_BOOKINGS_STORAGE_KEY = 'vivre_local_room_bookings_v1';
     const LOCAL_GCAL_EVENT_MAP_KEY = 'vivre_gcal_event_map_v1';
@@ -267,6 +267,63 @@ using (true);`;
         }
       } catch (_) {}
       return set;
+    }
+
+    function normalizeGcalWebhookUrl(rawUrl) {
+      return String(rawUrl || '')
+        .trim()
+        .replace(/\/a\/macros\/[^/]+\/s\//i, '/macros/s/');
+    }
+
+    function invokeAppsScriptJsonpDelete(baseUrl, paramsObj, timeoutMs = 9000) {
+      return new Promise((resolve) => {
+        if (!baseUrl || typeof document === 'undefined') {
+          resolve({ ok: false, deleted: false });
+          return;
+        }
+        const cbName = '__vivreGcalDelCb_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
+        const url = new URL(normalizeGcalWebhookUrl(baseUrl));
+        Object.entries({ ...paramsObj, callback: cbName }).forEach(([k, v]) => {
+          if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
+        });
+
+        let done = false;
+        const script = document.createElement('script');
+        const cleanup = () => {
+          if (script.parentNode) script.parentNode.removeChild(script);
+          try {
+            delete window[cbName];
+          } catch (_) {
+            window[cbName] = undefined;
+          }
+        };
+
+        const timer = setTimeout(() => {
+          if (done) return;
+          done = true;
+          cleanup();
+          resolve({ ok: false, deleted: false, timeout: true });
+        }, timeoutMs);
+
+        window[cbName] = (res) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          cleanup();
+          resolve(res && typeof res === 'object' ? res : { ok: true, deleted: Boolean(res) });
+        };
+
+        script.onerror = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          cleanup();
+          resolve({ ok: false, deleted: false, error: 'jsonp_failed' });
+        };
+
+        script.src = url.toString();
+        document.body.appendChild(script);
+      });
     }
 
     async function fetchWithTimeout(resource, options = {}, timeoutMs = 9000) {
@@ -1880,15 +1937,19 @@ using (true);`;
             clearStoredProviderToken();
           }
 
-          // 2. Duplicate-proof Apps Script fallback ONLY when REST API did not delete it.
-          // CRITICAL: Never send `event`, `start`, or `end` keys here so an older `createEvent`
-          // Apps Script deployment can NEVER accidentally create a duplicate event!
+          // 2. Duplicate-proof Apps Script fallback ONLY when REST API did not delete it
+          // (e.g. when staff account only has read access 403 on shared calendar, or OAuth token expired).
+          // CRITICAL: Never send `event`, `start`, or `end` keys so an older `createEvent`
+          // Apps Script deployment cannot create a duplicate event!
           let webhookDeleted = false;
-          if (!apiDeleted && !alreadyAbsent && DEFAULT_GCAL_WEBHOOK_URL) {
-            const safeDeletePayload = JSON.stringify({
+          let webhookDispatchedOpaque = false;
+          const cleanWebhookUrl = normalizeGcalWebhookUrl(DEFAULT_GCAL_WEBHOOK_URL);
+
+          if (!apiDeleted && !alreadyAbsent && cleanWebhookUrl) {
+            const deleteParams = {
               action: 'delete',
               mode: 'delete',
-              deleteOnly: true,
+              deleteOnly: 'true',
               calendarId: GOOGLE_CALENDAR_ID,
               eventId: rawTargetId,
               booking_date: bookingDate,
@@ -1897,31 +1958,109 @@ using (true);`;
               title: item.title,
               room_name: item.room_name,
               target_summary: `[${item.room_name}] ${item.title}`
+            };
+            const safeDeletePayload = JSON.stringify({
+              ...deleteParams,
+              deleteOnly: true
             });
 
-            const sep = DEFAULT_GCAL_WEBHOOK_URL.includes('?') ? '&' : '?';
-            const deleteHookUrl = `${DEFAULT_GCAL_WEBHOOK_URL}${sep}action=delete`;
+            const sep = cleanWebhookUrl.includes('?') ? '&' : '?';
+            const deleteHookUrl = `${cleanWebhookUrl}${sep}action=delete`;
 
+            // 2a. Try standard CORS POST to /macros/s/.../exec
             try {
-              const hookRes = await fetchWithTimeout(deleteHookUrl, {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'text/plain;charset=utf-8'
+              const hookRes = await fetchWithTimeout(
+                deleteHookUrl,
+                {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'text/plain;charset=utf-8'
+                  },
+                  body: safeDeletePayload
                 },
-                body: safeDeletePayload
-              });
+                9000
+              );
               if (hookRes.ok) {
                 const text = await hookRes.text();
                 try {
                   const json = JSON.parse(text);
-                  // Strict check: only accept explicit `deleted: true` (never `ok: true` alone)
-                  webhookDeleted = json?.deleted === true;
-                } catch (_) {
-                  webhookDeleted = false;
-                }
+                  if (json?.deleted === true || Number(json?.deletedCount || 0) > 0) {
+                    webhookDeleted = true;
+                  }
+                } catch (_) {}
               }
             } catch (hookErr) {
-              console.warn('GCal webhook delete error:', hookErr);
+              console.warn('CORS POST to Apps Script threw (trying no-cors / JSONP):', hookErr);
+              // Send opaque no-cors POST so doPost(e) still executes even if Workspace domain blocks CORS redirect
+              try {
+                await fetchWithTimeout(
+                  deleteHookUrl,
+                  {
+                    method: 'POST',
+                    mode: 'no-cors',
+                    headers: {
+                      'Content-Type': 'text/plain;charset=utf-8'
+                    },
+                    body: safeDeletePayload
+                  },
+                  7000
+                );
+                webhookDispatchedOpaque = true;
+              } catch (_) {}
+            }
+
+            // 2b. If not yet confirmed deleted, try JSONP GET (works across Workspace domain restrictions when doGet is deployed)
+            if (!webhookDeleted) {
+              const jsonpRes = await invokeAppsScriptJsonpDelete(cleanWebhookUrl, deleteParams, 6500);
+              if (jsonpRes?.deleted === true || Number(jsonpRes?.deletedCount || 0) > 0) {
+                webhookDeleted = true;
+              }
+            }
+
+            // 2c. If we have a valid OAuth token with read access, verify on Google Calendar whether the event is now gone!
+            if (!webhookDeleted && activeToken && bookingDate) {
+              try {
+                await new Promise((r) => setTimeout(r, 700));
+                const baseDayMs = new Date(`${bookingDate}T00:00:00+08:00`).getTime();
+                const tMin = Number.isNaN(baseDayMs)
+                  ? `${bookingDate}T00:00:00+08:00`
+                  : new Date(baseDayMs - 12 * 3600 * 1000).toISOString();
+                const tMax = Number.isNaN(baseDayMs)
+                  ? `${bookingDate}T23:59:59+08:00`
+                  : new Date(baseDayMs + 36 * 3600 * 1000).toISOString();
+                const verifyRes = await fetchWithTimeout(
+                  `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(
+                    GOOGLE_CALENDAR_ID
+                  )}/events?singleEvents=true&maxResults=250&timeMin=${encodeURIComponent(
+                    tMin
+                  )}&timeMax=${encodeURIComponent(tMax)}`,
+                  {
+                    method: 'GET',
+                    headers: { Authorization: `Bearer ${activeToken}` }
+                  },
+                  7000
+                );
+                if (verifyRes.ok) {
+                  const vData = await verifyRes.json();
+                  const stillExists = (vData?.items || []).some((ev) => {
+                    if (!ev || ev.status === 'cancelled') return false;
+                    const parsed = detectRoomFromCalendarEvent(ev);
+                    const evNorm = normalizeCalendarTitle(ev.summary || '');
+                    const pNorm = parsed ? normalizeCalendarTitle(parsed.title) : '';
+                    const sameD = parsed
+                      ? parsed.booking_date === bookingDate
+                      : String(ev.start?.dateTime || ev.start?.date || '').startsWith(bookingDate);
+                    return sameD && Boolean(targetTitle) && (evNorm === targetTitle || pNorm === targetTitle);
+                  });
+                  if (!stillExists) {
+                    webhookDeleted = true;
+                  }
+                }
+              } catch (_) {}
+            }
+
+            if (!webhookDeleted && webhookDispatchedOpaque && !apiForbidden) {
+              setCalendarReloadKey((k) => k + 1);
             }
           }
 
@@ -2233,11 +2372,19 @@ using (true);`;
             );
           } else {
             setCalendarReloadKey((k) => k + 1);
+            const reasonHint =
+              gcalDel.reason === 'oauth_forbidden'
+                ? lang === 'en'
+                  ? 'account has read-only access to shared calendar & Apps Script Web App needs "Who has access: Anyone" + New version'
+                  : 'akun hanya punya akses baca di kalender grup & Apps Script perlu di-set "Who has access: Anyone" + New version'
+                : lang === 'en'
+                ? 'check Apps Script deployment "Who has access: Anyone" or calendar edit permission'
+                : 'pastikan Apps Script di-deploy "Who has access: Anyone" (New version) atau akun diberi izin edit kalender';
             showToast(
               'error',
               lang === 'en'
-                ? 'Removed from list, but Google Calendar rejected delete (check calendar write permission / popup blocker).'
-                : 'Dihapus dari list, tetapi Google Calendar menolak akses hapus (pastikan popup tidak diblokir atau akun punya izin edit kalender).'
+                ? `Removed from list, but Google Calendar rejected delete (${reasonHint}).`
+                : `Dihapus dari list, tetapi Google Calendar menolak akses hapus (${reasonHint}).`
             );
           }
 
